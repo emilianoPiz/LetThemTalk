@@ -17,7 +17,7 @@ LetThemTalk solves this by giving each developer's agent a shared, auditable mai
 - **Atomic filesystem transport**: Uses temporary staging, `fsync`, and atomic `link`/`rename` semantics so consumers never observe half-written messages.
 - **Defense-in-depth guardrails**: Strict frontmatter parsing, loop prevention, idempotent deduplication, payload isolation with boundary nonces, and automatic dead-lettering.
 
-## Architecture
+## Architecture V0.1
 
 The codebase is organized into focused packages:
 
