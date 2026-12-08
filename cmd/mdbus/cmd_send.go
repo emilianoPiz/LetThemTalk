@@ -1,0 +1,208 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/emilianopizzuti/mdbus/internal/guardrail"
+	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/mdbus/internal/transport"
+)
+
+type sendResult struct {
+	Message message.Message       `json:"message"`
+	Ref     transport.EnvelopeRef `json:"ref"`
+}
+
+func (a *App) runSend(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	var (
+		busDir    string
+		fromAgent string
+		toAgent   string
+		threadID  string
+		msgID     string
+		hopCount  int
+		maxHops   int
+		forward   bool
+		statusRaw string
+		body      string
+		bodyFile  string
+		jsonOut   bool
+	)
+
+	fs.StringVar(&busDir, "bus", ".mdbus", "path to the mdbus root directory")
+	fs.StringVar(&fromAgent, "from", "", "sender agent identifier (required)")
+	fs.StringVar(&toAgent, "to", "", "recipient agent identifier (required)")
+	fs.StringVar(&threadID, "thread", "", "conversation thread identifier (auto-generated if omitted)")
+	fs.StringVar(&msgID, "id", "", "message identifier (auto-generated if omitted)")
+	fs.IntVar(&hopCount, "hop-count", 0, "current hop count")
+	fs.IntVar(&maxHops, "max-hops", 5, "maximum allowed hops")
+	fs.BoolVar(&forward, "forward", false, "increment hop_count via LoopGuard.NextHop")
+	fs.StringVar(&statusRaw, "status", string(message.StatusPending), "message lifecycle status")
+	fs.StringVar(&body, "body", "", "inline markdown body")
+	fs.StringVar(&bodyFile, "body-file", "", "path to markdown body file ('-' for stdin)")
+	fs.BoolVar(&jsonOut, "json", false, "output result as JSON")
+
+	if code, ok := a.parseFlags(fs, args); !ok {
+		return code
+	}
+
+	var bodySet, bodyFileSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "body":
+			bodySet = true
+		case "body-file":
+			bodyFileSet = true
+		}
+	})
+
+	if bodySet && bodyFileSet {
+		fmt.Fprintln(a.stderr, "mdbus send: --body and --body-file are mutually exclusive")
+		return 2
+	}
+	if busDir == "" {
+		fmt.Fprintln(a.stderr, "mdbus send: --bus must not be empty")
+		return 2
+	}
+	if fromAgent == "" || toAgent == "" {
+		fmt.Fprintln(a.stderr, "mdbus send: --from and --to are required")
+		return 2
+	}
+	if err := message.ValidateIdentifier(fromAgent); err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: invalid --from: %v\n", err)
+		return 2
+	}
+	if err := message.ValidateIdentifier(toAgent); err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: invalid --to: %v\n", err)
+		return 2
+	}
+	if threadID != "" {
+		if err := message.ValidateIdentifier(threadID); err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: invalid --thread: %v\n", err)
+			return 2
+		}
+	}
+	if msgID != "" {
+		if err := message.ValidateIdentifier(msgID); err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: invalid --id: %v\n", err)
+			return 2
+		}
+	}
+	status, err := message.ParseStatus(statusRaw)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: invalid --status: %v\n", err)
+		return 2
+	}
+	if hopCount < 0 || maxHops <= 0 {
+		fmt.Fprintln(a.stderr, "mdbus send: --hop-count must be >= 0 and --max-hops must be > 0")
+		return 2
+	}
+
+	if bodyFileSet {
+		var raw []byte
+		if bodyFile == "-" {
+			raw, err = io.ReadAll(a.stdin)
+		} else {
+			raw, err = os.ReadFile(bodyFile)
+		}
+		if err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: read body: %v\n", err)
+			return 1
+		}
+		body = string(raw)
+	}
+
+	if threadID == "" {
+		threadID, err = generatePrefixedID("thr-", 6)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: generate thread id: %v\n", err)
+			return 1
+		}
+	}
+	if msgID == "" {
+		msgID, err = generatePrefixedID("msg-", 8)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: generate message id: %v\n", err)
+			return 1
+		}
+	}
+
+	// Verifica preliminare di inizializzazione prima di invocare newDedup,
+	// evitando di creare .state/dedup/ come side-effect su un bus non inizializzato.
+	if !isBusInitialized(busDir) {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", transport.ErrNotInitialized)
+		return 1
+	}
+
+	tr, err := a.newTransport(busDir)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
+		return 1
+	}
+	dedup, err := a.newDedup(busDir)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
+		return 1
+	}
+	pipeline, err := guardrail.NewPipeline(guardrail.DefaultConfig(), dedup)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
+		return 1
+	}
+
+	msg := message.Message{
+		ID:        msgID,
+		Timestamp: time.Now().UTC(),
+		FromAgent: fromAgent,
+		ToAgent:   toAgent,
+		ThreadID:  threadID,
+		HopCount:  hopCount,
+		MaxHops:   maxHops,
+		Status:    status,
+		Body:      body,
+	}
+
+	prepared, err := pipeline.PrepareOutbound(ctx, msg, forward)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
+		return 1
+	}
+
+	ref, err := tr.Send(ctx, prepared)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		out, err := json.MarshalIndent(sendResult{Message: prepared, Ref: ref}, "", "  ")
+		if err != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: marshal output: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(a.stdout, string(out))
+		return 0
+	}
+
+	fmt.Fprintf(a.stdout, "Sent message %s (thread=%s, from=%s, to=%s, hop=%d/%d) -> %s\n",
+		prepared.ID, prepared.ThreadID, prepared.FromAgent, prepared.ToAgent,
+		prepared.HopCount, prepared.MaxHops, ref.Path)
+	return 0
+}
+
+func generatePrefixedID(prefix string, numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}

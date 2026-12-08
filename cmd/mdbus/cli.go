@@ -1,0 +1,136 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/emilianopizzuti/mdbus/internal/guardrail"
+	"github.com/emilianopizzuti/mdbus/internal/transport"
+)
+
+// Run è il punto di ingresso testabile della CLI invocato da main() e da cli_test.go.
+// Exit code POSIX: 0 = successo, 1 = errore runtime/hook, 2 = errore sintassi/argomenti.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return NewApp(stdin, stdout, stderr).Execute(ctx, args)
+}
+
+type App struct {
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	newTransport func(busDir string) (transport.Transport, error)
+	newDedup     func(busDir string) (guardrail.DedupStore, error)
+}
+
+// NewApp costruisce un'istanza App con le factory predefinite per LocalTransport e FileDedupStore.
+func NewApp(stdin io.Reader, stdout, stderr io.Writer) *App {
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &App{
+		stdin:  stdin,
+		stdout: stdout,
+		stderr: stderr,
+		newTransport: func(busDir string) (transport.Transport, error) {
+			return transport.NewLocalTransport(transport.LocalConfig{
+				RootDir: busDir,
+			})
+		},
+		newDedup: func(busDir string) (guardrail.DedupStore, error) {
+			dedupDir := filepath.Join(busDir, transport.DirInternalState, "dedup")
+			return guardrail.NewFileDedupStore(dedupDir, 5*time.Minute, time.Now)
+		},
+	}
+}
+
+// Execute instrada il sottocomando CLI e restituisce l'exit code POSIX.
+func (a *App) Execute(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		a.printUsage(a.stderr)
+		return 2
+	}
+
+	switch args[0] {
+	case "-h", "--help", "help":
+		a.printUsage(a.stdout)
+		return 0
+	case "init":
+		return a.runInit(ctx, args[1:])
+	case "send":
+		return a.runSend(ctx, args[1:])
+	case "watch":
+		return a.runWatch(ctx, args[1:])
+	case "inspect":
+		return a.runInspect(ctx, args[1:])
+	default:
+		fmt.Fprintf(a.stderr, "mdbus: unknown subcommand %q\n\n", args[0])
+		a.printUsage(a.stderr)
+		return 2
+	}
+}
+
+func (a *App) printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: mdbus <subcommand> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Subcommands:")
+	fmt.Fprintln(w, "  init     Initialize an mdbus directory layout")
+	fmt.Fprintln(w, "  send     Validate and send a message onto the bus")
+	fmt.Fprintln(w, "  watch    Poll inbox and execute hook for inbound messages")
+	fmt.Fprintln(w, "  inspect  Inspect threads, messages, and dead-letters")
+}
+
+// stringSliceFlag implementa flag.Value per flag ripetibili (es. --hook-arg, --folder).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	if s == nil {
+		return ""
+	}
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+// parseFlags esegue il parsing dei flag di un sottocomando gestendo errori di sintassi (exit 2) e help (exit 0).
+func (a *App) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
+	fs.SetOutput(a.stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, false
+		}
+		return 2, false
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(a.stderr, "mdbus %s: unexpected positional arguments: %s\n", fs.Name(), strings.Join(fs.Args(), " "))
+		return 2, false
+	}
+	return 0, true
+}
+
+// isBusInitialized verifica che il bus sia stato inizializzato prima di invocare newDedup,
+// evitando la creazione accidentale di .state/dedup/ su un bus non inizializzato.
+func isBusInitialized(busDir string) bool {
+	stateFile := filepath.Join(busDir, transport.DirInternalState, "bus.json")
+	if info, err := os.Stat(stateFile); err == nil && !info.IsDir() {
+		return true
+	}
+	inboxInfo, inboxErr := os.Stat(filepath.Join(busDir, string(transport.FolderInbox)))
+	outboxInfo, outboxErr := os.Stat(filepath.Join(busDir, string(transport.FolderOutbox)))
+	return inboxErr == nil && inboxInfo.IsDir() && outboxErr == nil && outboxInfo.IsDir()
+}

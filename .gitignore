@@ -1,0 +1,15 @@
+# Compiled binary
+/mdbus
+
+# Go test and build artifacts
+*.exe
+*.test
+*.out
+
+# Local mdbus test/runtime directory
+.mdbus/
+
+# OS and IDE files
+.DS_Store
+.idea/
+.vscode/
