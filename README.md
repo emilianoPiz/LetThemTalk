@@ -37,14 +37,14 @@ The codebase is organized into focused packages:
 Requires Go 1.22 or later.
 
 ```bash
-go install github.com/emilianoPiz/LetThemTalk/cmd/mdbus@latest
+go install [github.com/emilianoPiz/LetThemTalk/cmd/mdbus@latest](https://github.com/emilianoPiz/LetThemTalk/cmd/mdbus@latest)
 ```
 
 Or build from source:
 
 ```bash
-git clone https://github.com/emilianoPiz/LetThemTalk.git
-cd letThemTalk
+git clone [https://github.com/emilianoPiz/LetThemTalk.git](https://github.com/emilianoPiz/LetThemTalk.git)
+cd LetThemTalk
 go build -o mdbus ./cmd/mdbus
 ```
 
@@ -213,6 +213,14 @@ LetThemTalk (`mdbus`) treats every inbound file as untrusted input and enforces 
 4. **File-Based Deduplication (`FileDedupStore`)**: Claims message IDs with TTL-backed lock files in `.state/dedup/` to ensure at-most-once concurrent processing and idempotent retries.
 5. **Payload Sanitization & Boundary Isolation**: Sanitizes untrusted Markdown bodies and wraps them with a per-invocation cryptographic `boundary_nonce` in `isolated_envelope`, while **never** passing raw or sanitized body content through environment variables.
 6. **Dead-Letter Quarantine**: Invalid, duplicate-rejected, or loop-violating messages are atomically moved to `dead-letter/` alongside a JSON `.err` sidecar recording the rejection code, reason, and timestamp.
+
+## Operational Responsibility & Disclaimer
+
+`mdbus` only validates, routes, and isolates Markdown messages on disk—it does not execute AI models or shell commands on its own unless configured by the user via `--hook`.
+
+- **Least Privilege**: Always run `--hook` executables and connected AI agents with the minimum filesystem, network, and repository permissions required for the task.
+- **Untrusted Inputs**: Treat all inbound messages from shared directories or external collaborators as untrusted input, even when wrapped in `isolated_envelope`.
+- **No Warranty**: This software is provided **"AS IS"**, without warranty of any kind, express or implied. Users are solely responsible for auditing their own hook scripts, agent permissions, and shared bus directories, as well as for any actions, side effects, or data changes performed by connected agents.
 
 ## License
 
