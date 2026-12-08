@@ -13,13 +13,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 const (
-	defaultLockTTL  = 5 * time.Minute
-	dedupDirPerm    = 0o750
-	dedupFilePerm   = 0o640
+	defaultLockTTL = DefaultLockTTL
+	dedupDirPerm   = 0o750
+	dedupFilePerm  = 0o640
 )
 
 // DedupRecord stores metadata for a committed message ID in .seen.
@@ -39,6 +39,12 @@ type DedupStore interface {
 	Release(ctx context.Context, id string) error
 	Has(ctx context.Context, id string) (bool, error)
 	Seed(ctx context.Context, dirs ...string) (int, error)
+}
+
+// LeaseRenewer is optionally implemented by DedupStores that support refreshing
+// an active claim lease while a slow hook is still running.
+type LeaseRenewer interface {
+	Renew(ctx context.Context, id string) error
 }
 
 type lockMetadata struct {
@@ -297,7 +303,7 @@ func (s *FileDedupStore) acquireReclaim(id, reclaimPath string) (bool, error) {
 }
 
 func (s *FileDedupStore) readLockTime(path string) (time.Time, error) {
-	data, err := os.ReadFile(path)
+	data, err := readLimitedFileNoFollow(path, 64<<10)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -307,7 +313,7 @@ func (s *FileDedupStore) readLockTime(path string) (time.Time, error) {
 			return meta.AcquiredAt, nil
 		}
 	}
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	if statErr != nil {
 		return time.Time{}, statErr
 	}
@@ -395,6 +401,72 @@ func (s *FileDedupStore) Commit(ctx context.Context, rec DedupRecord) error {
 	return nil
 }
 
+// LockTTL returns the configured lock TTL for this store.
+func (s *FileDedupStore) LockTTL() time.Duration {
+	return s.lockTTL
+}
+
+// Renew refreshes the timestamp on an active .lock file held by the current process
+// so stale-lock recovery will not reclaim it while a slow hook is still executing.
+func (s *FileDedupStore) Renew(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if id == "" {
+		return errors.New("guardrail: empty message id in renew")
+	}
+
+	s.mu.Lock()
+	_, active := s.inFlight[id]
+	s.mu.Unlock()
+	if !active {
+		return ErrLockNotHeld
+	}
+
+	lockPath := s.lockPath(id)
+	data, err := readLimitedFileNoFollow(lockPath, 64<<10)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrLockNotHeld
+		}
+		return fmt.Errorf("guardrail: read lock on renew: %w", err)
+	}
+
+	var existing lockMetadata
+	if len(data) > 0 && json.Unmarshal(data, &existing) == nil {
+		if existing.PID != 0 && existing.PID != os.Getpid() {
+			return ErrLockNotHeld
+		}
+	}
+
+	refreshed := lockMetadata{
+		PID:        os.Getpid(),
+		MessageID:  id,
+		AcquiredAt: s.now().UTC(),
+	}
+	payload, err := json.Marshal(refreshed)
+	if err != nil {
+		return fmt.Errorf("guardrail: marshal lock metadata on renew: %w", err)
+	}
+	tmpPath, err := s.writeSyncedTemp(".lock-*.tmp", payload)
+	if err != nil {
+		return err
+	}
+	if renameErr := os.Rename(tmpPath, lockPath); renameErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("guardrail: renew lock: %w", renameErr)
+	}
+
+	s.mu.Lock()
+	_, stillActive := s.inFlight[id]
+	s.mu.Unlock()
+	if !stillActive {
+		_ = os.Remove(lockPath)
+		return ErrLockNotHeld
+	}
+	return nil
+}
+
 // Release removes the .lock file and clears the in-flight entry so the message can be retried.
 func (s *FileDedupStore) Release(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
@@ -464,9 +536,22 @@ func (s *FileDedupStore) Seed(ctx context.Context, dirs ...string) (int, error) 
 				continue
 			}
 
-			raw, readErr := os.ReadFile(filepath.Join(dir, name))
+			fullPath := filepath.Join(dir, name)
+			info, lstatErr := os.Lstat(fullPath)
+			if lstatErr != nil {
+				if errors.Is(lstatErr, os.ErrNotExist) {
+					continue
+				}
+				return seeded, fmt.Errorf("guardrail: lstat seed file %s: %w", name, lstatErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				// Never follow symlinks or read non-regular entries.
+				continue
+			}
+
+			raw, readErr := readLimitedFileNoFollow(fullPath, message.MaxRawMessageBytes+1)
 			if readErr != nil {
-				if errors.Is(readErr, os.ErrNotExist) {
+				if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, ErrSymlinkNotAllowed) {
 					continue
 				}
 				return seeded, fmt.Errorf("guardrail: read seed file %s: %w", name, readErr)

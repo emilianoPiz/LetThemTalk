@@ -8,14 +8,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/guardrail"
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
-	"github.com/emilianopizzuti/letThemTalk/internal/transport"
+	"github.com/emilianoPiz/LetThemTalk/internal/guardrail"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/transport"
 )
 
 type capturedHookPayload struct {
@@ -31,6 +32,26 @@ func TestHelperHookProcess(t *testing.T) {
 	if mode == "fail" {
 		_, _ = os.Stderr.WriteString("simulated hook failure\n")
 		os.Exit(1)
+	}
+	if mode == "sleep" {
+		ms, _ := strconv.Atoi(os.Getenv("MDBUS_TEST_HOOK_SLEEP_MS"))
+		if ms <= 0 {
+			ms = 100
+		}
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	if mode == "fail-once" {
+		countFile := os.Getenv("MDBUS_TEST_HOOK_COUNT_FILE")
+		if countFile != "" {
+			rawCount, _ := os.ReadFile(countFile)
+			n, _ := strconv.Atoi(strings.TrimSpace(string(rawCount)))
+			n++
+			_ = os.WriteFile(countFile, []byte(strconv.Itoa(n)), 0o600)
+			if n == 1 {
+				_, _ = os.Stderr.WriteString("transient hook failure\n")
+				os.Exit(1)
+			}
+		}
 	}
 
 	raw, err := io.ReadAll(os.Stdin)
@@ -426,7 +447,7 @@ func TestWatchHookErrorAndInFlightAndRace(t *testing.T) {
 
 		app := NewApp(nil, &stdout, &stderr)
 		app.newTransport = func(string) (transport.Transport, error) { return fakeTr, nil }
-		app.newDedup = func(string) (guardrail.DedupStore, error) { return fakeDedup, nil }
+		app.newDedup = func(string, time.Duration) (guardrail.DedupStore, error) { return fakeDedup, nil }
 
 		t.Setenv("MDBUS_TEST_HOOK", "1")
 		t.Setenv("MDBUS_TEST_HOOK_MODE", "capture")
@@ -455,12 +476,283 @@ func TestWatchAndInspectFlagValidation(t *testing.T) {
 	if code := Run(context.Background(), []string{"watch", "--agent", "bob", "--hook", "echo", "--interval", "0s"}, nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("expected exit 2 for --interval <= 0, got %d", code)
 	}
+	if code := Run(context.Background(), []string{"watch", "--agent", "bob", "--hook", "echo", "--max-hook-retries", "0"}, nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for --max-hook-retries <= 0, got %d", code)
+	}
+	if code := Run(context.Background(), []string{"watch", "--agent", "bob", "--hook", "echo", "--retry-backoff", "-1s"}, nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for --retry-backoff < 0, got %d", code)
+	}
 	if code := Run(context.Background(), []string{"inspect", "--status", "bogus"}, nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("expected exit 2 for invalid --status, got %d", code)
 	}
 	if code := Run(context.Background(), []string{"inspect", "--folder", "unknown"}, nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("expected exit 2 for invalid --folder, got %d", code)
 	}
+}
+
+func TestWatchLockTTLAlignmentAndLeaseRenewal(t *testing.T) {
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := Run(context.Background(), []string{
+		"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-lease-1", "--body", "slow work",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("send failed: %s", stderr.String())
+	}
+
+	var observedTTL time.Duration
+	var storeRef *guardrail.FileDedupStore
+	app := NewApp(nil, &stdout, &stderr)
+	app.newDedup = func(dir string, lockTTL time.Duration) (guardrail.DedupStore, error) {
+		observedTTL = lockTTL
+		s, err := guardrail.NewFileDedupStore(filepath.Join(dir, transport.DirInternalState, "dedup"), lockTTL, time.Now)
+		storeRef = s
+		return s, err
+	}
+
+	outFile := filepath.Join(t.TempDir(), "lease-hook-out.json")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "sleep")
+	t.Setenv("MDBUS_TEST_HOOK_SLEEP_MS", "60")
+	t.Setenv("MDBUS_TEST_HOOK_OUT", outFile)
+
+	stdout.Reset()
+	stderr.Reset()
+	code := app.Execute(context.Background(), []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--hook-timeout", "10m",
+		"--once", "--json",
+	})
+	if code != 0 {
+		t.Fatalf("watch failed (exit %d): %s", code, stderr.String())
+	}
+
+	wantTTL := 10*time.Minute + guardrail.HookLockTTLMargin
+	if observedTTL != wantTTL {
+		t.Fatalf("observed lockTTL = %v, want %v", observedTTL, wantTTL)
+	}
+	if storeRef == nil || storeRef.LockTTL() != wantTTL {
+		t.Fatalf("store LockTTL mismatch: %v", storeRef)
+	}
+	if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderProcessed), "msg-lease-1.md")); err != nil {
+		t.Fatalf("expected msg-lease-1.md in processed/: %v", err)
+	}
+
+	// Verify lease renewal helper keeps a short TTL lock alive during slow hook execution.
+	shortStore, err := guardrail.NewFileDedupStore(t.TempDir(), 90*time.Millisecond, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := shortStore.Claim(context.Background(), "msg-renew-hook")
+	if err != nil || st != guardrail.ClaimAcquired {
+		t.Fatalf("Claim: (%v, %v)", st, err)
+	}
+	t.Setenv("MDBUS_TEST_HOOK_SLEEP_MS", "180")
+	if err := executeHookWithLease(
+		context.Background(),
+		shortStore,
+		90*time.Millisecond,
+		"msg-renew-hook",
+		os.Args[0],
+		[]string{"-test.run=^TestHelperHookProcess$"},
+		HookInput{
+			Metadata: guardrail.TrustedMetadata{
+				ID:        "msg-renew-hook",
+				FromAgent: "alice",
+				ToAgent:   "bob",
+				ThreadID:  "thr-1",
+				MaxHops:   3,
+				Status:    message.StatusPending,
+			},
+		},
+		2*time.Second,
+	); err != nil {
+		t.Fatalf("executeHookWithLease failed: %v", err)
+	}
+	// Release must succeed cleanly after renewal stops.
+	if err := shortStore.Release(context.Background(), "msg-renew-hook"); err != nil {
+		t.Fatalf("Release after executeHookWithLease: %v", err)
+	}
+}
+
+func TestWatchBoundedRetriesAndTransientRecovery(t *testing.T) {
+	t.Run("max_retries_across_once_runs", func(t *testing.T) {
+		busDir := filepath.Join(t.TempDir(), "bus")
+		var stdout, stderr bytes.Buffer
+		if code := Run(context.Background(), []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+		if code := Run(context.Background(), []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-maxretry-once", "--body", "always fail",
+		}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("send failed: %s", stderr.String())
+		}
+
+		t.Setenv("MDBUS_TEST_HOOK", "1")
+		t.Setenv("MDBUS_TEST_HOOK_MODE", "fail")
+
+		// Attempt 1 -> hook_error_retry (remains in inbox)
+		stdout.Reset()
+		stderr.Reset()
+		code := Run(context.Background(), []string{
+			"watch", "--bus", busDir, "--agent", "bob",
+			"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+			"--max-hook-retries", "2", "--retry-backoff", "10ms",
+			"--once", "--json",
+		}, nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("watch attempt 1 failed (exit %d): %s", code, stderr.String())
+		}
+		var ev1 watchEvent
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &ev1); err != nil {
+			t.Fatalf("unmarshal attempt 1 event (%q): %v", stdout.String(), err)
+		}
+		if ev1.Event != "hook_error_retry" || ev1.Attempt != 1 || ev1.MaxRetries != 2 {
+			t.Fatalf("unexpected attempt 1 event: %+v", ev1)
+		}
+		if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderInbox), "msg-maxretry-once.md")); err != nil {
+			t.Fatalf("expected message in inbox after attempt 1: %v", err)
+		}
+
+		// Attempt 2 -> hits max-hook-retries=2 -> dead-lettered with HOOK_MAX_RETRIES_EXCEEDED
+		stdout.Reset()
+		stderr.Reset()
+		code = Run(context.Background(), []string{
+			"watch", "--bus", busDir, "--agent", "bob",
+			"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+			"--max-hook-retries", "2", "--retry-backoff", "10ms",
+			"--once", "--json",
+		}, nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("watch attempt 2 failed (exit %d): %s", code, stderr.String())
+		}
+		var ev2 watchEvent
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &ev2); err != nil {
+			t.Fatalf("unmarshal attempt 2 event (%q): %v", stdout.String(), err)
+		}
+		if ev2.Event != "dead_letter" || ev2.Code != "HOOK_MAX_RETRIES_EXCEEDED" || ev2.Attempt != 2 || ev2.MaxRetries != 2 {
+			t.Fatalf("unexpected attempt 2 event: %+v", ev2)
+		}
+		errSidecar := filepath.Join(busDir, string(transport.FolderDeadLetter), "msg-maxretry-once.md.err")
+		errBytes, err := os.ReadFile(errSidecar)
+		if err != nil {
+			t.Fatalf("expected .err sidecar at %s: %v", errSidecar, err)
+		}
+		if !strings.Contains(string(errBytes), `"HOOK_MAX_RETRIES_EXCEEDED"`) {
+			t.Fatalf("unexpected dead-letter sidecar: %s", string(errBytes))
+		}
+	})
+
+	t.Run("continuous_watch_backoff_and_max_retries", func(t *testing.T) {
+		busDir := filepath.Join(t.TempDir(), "bus")
+		var initOut, initErr bytes.Buffer
+		if code := Run(context.Background(), []string{"init", "--bus", busDir}, nil, &initOut, &initErr); code != 0 {
+			t.Fatalf("init failed: %s", initErr.String())
+		}
+		if code := Run(context.Background(), []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-maxretry-cont", "--body", "always fail",
+		}, nil, &initOut, &initErr); code != 0 {
+			t.Fatalf("send failed: %s", initErr.String())
+		}
+
+		t.Setenv("MDBUS_TEST_HOOK", "1")
+		t.Setenv("MDBUS_TEST_HOOK_MODE", "fail")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout, stderr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- Run(ctx, []string{
+				"watch", "--bus", busDir, "--agent", "bob",
+				"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+				"--interval", "15ms",
+				"--retry-backoff", "20ms",
+				"--max-hook-retries", "3",
+				"--json",
+			}, nil, &stdout, &stderr)
+		}()
+
+		errSidecar := filepath.Join(busDir, string(transport.FolderDeadLetter), "msg-maxretry-cont.md.err")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(errSidecar); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel()
+		code := <-done
+		if code != 0 {
+			t.Fatalf("watch exited %d: %s", code, stderr.String())
+		}
+		errBytes, err := os.ReadFile(errSidecar)
+		if err != nil {
+			t.Fatalf("expected %s to exist after retries: %v (stdout=%s)", errSidecar, err, stdout.String())
+		}
+		if !strings.Contains(string(errBytes), `"HOOK_MAX_RETRIES_EXCEEDED"`) {
+			t.Fatalf("unexpected sidecar content: %s", string(errBytes))
+		}
+	})
+
+	t.Run("transient_failure_recovers_on_retry", func(t *testing.T) {
+		busDir := filepath.Join(t.TempDir(), "bus")
+		var initOut, initErr bytes.Buffer
+		if code := Run(context.Background(), []string{"init", "--bus", busDir}, nil, &initOut, &initErr); code != 0 {
+			t.Fatalf("init failed: %s", initErr.String())
+		}
+		if code := Run(context.Background(), []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-transient-1", "--body", "recover me",
+		}, nil, &initOut, &initErr); code != 0 {
+			t.Fatalf("send failed: %s", initErr.String())
+		}
+
+		countFile := filepath.Join(t.TempDir(), "hook-count.txt")
+		t.Setenv("MDBUS_TEST_HOOK", "1")
+		t.Setenv("MDBUS_TEST_HOOK_MODE", "fail-once")
+		t.Setenv("MDBUS_TEST_HOOK_COUNT_FILE", countFile)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout, stderr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- Run(ctx, []string{
+				"watch", "--bus", busDir, "--agent", "bob",
+				"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+				"--interval", "15ms",
+				"--retry-backoff", "20ms",
+				"--max-hook-retries", "3",
+				"--json",
+			}, nil, &stdout, &stderr)
+		}()
+
+		processedPath := filepath.Join(busDir, string(transport.FolderProcessed), "msg-transient-1.md")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(processedPath); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel()
+		code := <-done
+		if code != 0 {
+			t.Fatalf("watch exited %d: %s", code, stderr.String())
+		}
+		if _, err := os.Stat(processedPath); err != nil {
+			t.Fatalf("expected %s to exist after recovery: %v (stdout=%s)", processedPath, err, stdout.String())
+		}
+		rawCount, err := os.ReadFile(countFile)
+		if err != nil || strings.TrimSpace(string(rawCount)) != "2" {
+			t.Fatalf("expected 2 hook invocations, got %q (err=%v)", string(rawCount), err)
+		}
+	})
 }
 
 type raceTransport struct {

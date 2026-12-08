@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 // Decision represents the outcome of inbound guardrail evaluation.
@@ -26,13 +26,32 @@ const (
 	ClaimInFlight    ClaimStatus = "in_flight"
 )
 
-var (
-	ErrLoopDetected     = errors.New("guardrail: infinite loop detected (hop_count >= max_hops)")
-	ErrInvalidHopBounds = errors.New("guardrail: invalid hop_count or max_hops")
-	ErrDuplicateID      = errors.New("guardrail: duplicate message id")
-	ErrPayloadTooLarge  = errors.New("guardrail: payload body exceeds maximum bytes")
-	ErrEmptyHookInput   = errors.New("guardrail: empty raw message")
+const (
+	DefaultLockTTL    = 5 * time.Minute
+	HookLockTTLMargin = 30 * time.Second
 )
+
+var (
+	ErrLoopDetected      = errors.New("guardrail: infinite loop detected (hop_count >= max_hops)")
+	ErrInvalidHopBounds  = errors.New("guardrail: invalid hop_count or max_hops")
+	ErrDuplicateID       = errors.New("guardrail: duplicate message id")
+	ErrPayloadTooLarge   = errors.New("guardrail: payload body exceeds maximum bytes")
+	ErrEmptyHookInput    = errors.New("guardrail: empty raw message")
+	ErrSymlinkNotAllowed = errors.New("guardrail: symlink not allowed")
+	ErrLockNotHeld       = errors.New("guardrail: dedup lock not held by current worker")
+)
+
+// EffectiveLockTTL derives a safe dedup lock TTL from baseTTL and hookTimeout so
+// slow hooks do not lose their exclusive lock before completion.
+func EffectiveLockTTL(baseTTL, hookTimeout time.Duration) time.Duration {
+	if baseTTL <= 0 {
+		baseTTL = DefaultLockTTL
+	}
+	if hookTimeout > 0 && hookTimeout+HookLockTTLMargin > baseTTL {
+		return hookTimeout + HookLockTTLMargin
+	}
+	return baseTTL
+}
 
 // Config configures the guardrail pipeline behavior.
 type Config struct {
@@ -49,7 +68,7 @@ func DefaultConfig() Config {
 	return Config{
 		MaxBodyBytes:          1 << 20,
 		DuplicateToDeadLetter: true,
-		LockTTL:               5 * time.Minute,
+		LockTTL:               DefaultLockTTL,
 		StripControlChars:     true,
 		NeutralizePromptTags:  true,
 		Now:                   time.Now,

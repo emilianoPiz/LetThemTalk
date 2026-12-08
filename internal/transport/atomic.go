@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 // WriteFileAtomic writes data to a unique temporary file in tmpDir (same filesystem

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 type Folder string
@@ -20,10 +20,11 @@ const (
 )
 
 var (
-	ErrNotInitialized = errors.New("transport: bus directories not initialized")
-	ErrAlreadyExists  = errors.New("transport: message already exists")
-	ErrNotFound       = errors.New("transport: envelope not found")
-	ErrInvalidPath    = errors.New("transport: unsafe path or identifier")
+	ErrNotInitialized    = errors.New("transport: bus directories not initialized")
+	ErrAlreadyExists     = errors.New("transport: message already exists")
+	ErrNotFound          = errors.New("transport: envelope not found")
+	ErrInvalidPath       = errors.New("transport: unsafe path or identifier")
+	ErrSymlinkNotAllowed = errors.New("transport: symlink not allowed")
 )
 
 // EnvelopeRef uniquely identifies a message file in a transport folder.

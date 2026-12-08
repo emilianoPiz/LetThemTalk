@@ -1,6 +1,6 @@
 package guardrail
 
-import "github.com/emilianopizzuti/letThemTalk/internal/message"
+import "github.com/emilianoPiz/LetThemTalk/internal/message"
 
 // LoopGuard enforces hop_count and max_hops bounds to prevent infinite forwarding loops.
 type LoopGuard struct{}

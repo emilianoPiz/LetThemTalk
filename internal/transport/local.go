@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 const (
@@ -67,19 +66,64 @@ func (t *LocalTransport) stateDir() string {
 	return filepath.Join(t.cfg.RootDir, DirInternalState)
 }
 
+func (t *LocalTransport) dedupDir() string {
+	return filepath.Join(t.stateDir(), "dedup")
+}
+
+func (t *LocalTransport) isBusMarkerPresent() bool {
+	if info, err := os.Lstat(filepath.Join(t.stateDir(), "bus.json")); err == nil && info.Mode().IsRegular() {
+		return true
+	}
+	markers := []string{
+		t.folderDir(FolderInbox),
+		t.folderDir(FolderOutbox),
+		t.folderDir(FolderProcessed),
+		t.folderDir(FolderDeadLetter),
+		t.stateDir(),
+		t.dedupDir(),
+	}
+	for _, dir := range markers {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *LocalTransport) ensureInitialized() error {
+	rootInfo, err := os.Stat(t.cfg.RootDir)
+	if err != nil || !rootInfo.IsDir() {
+		return ErrNotInitialized
+	}
+	if !t.isBusMarkerPresent() {
+		return ErrNotInitialized
+	}
+
 	required := []string{
 		t.tmpDir(),
 		t.stateDir(),
+		t.dedupDir(),
 		t.folderDir(FolderInbox),
 		t.folderDir(FolderOutbox),
 		t.folderDir(FolderProcessed),
 		t.folderDir(FolderDeadLetter),
 	}
 	for _, dir := range required {
-		info, err := os.Stat(dir)
-		if err != nil || !info.IsDir() {
-			return ErrNotInitialized
+		info, err := os.Lstat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return ErrNotInitialized
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		t.mu.Lock()
+		mkErr := os.MkdirAll(dir, t.cfg.DirPerm)
+		t.mu.Unlock()
+		if mkErr != nil {
+			return mkErr
 		}
 	}
 	return nil
@@ -98,6 +142,7 @@ func (t *LocalTransport) Init(ctx context.Context) error {
 		t.cfg.RootDir,
 		t.tmpDir(),
 		t.stateDir(),
+		t.dedupDir(),
 		t.folderDir(FolderOutbox),
 		t.folderDir(FolderInbox),
 		t.folderDir(FolderProcessed),
@@ -208,15 +253,24 @@ func (t *LocalTransport) Poll(ctx context.Context, toAgent string) ([]InboundEnv
 		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") {
 			continue
 		}
-		info, err := entry.Info()
+		fullPath, err := ResolveSafeChild(inboxDir, name)
+		if err != nil {
+			continue
+		}
+		info, err := os.Lstat(fullPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, err
 		}
-		fullPath, err := ResolveSafeChild(inboxDir, name)
-		if err != nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if qErr := t.quarantineSymlink(fullPath, name, toAgent); qErr != nil {
+				return nil, qErr
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		candidates = append(candidates, pollCandidate{
@@ -238,9 +292,15 @@ func (t *LocalTransport) Poll(ctx context.Context, toAgent string) ([]InboundEnv
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		raw, err := readLimitedFile(c.path, message.MaxRawMessageBytes+1)
+		raw, err := readLimitedFileNoFollow(c.path, message.MaxRawMessageBytes+1)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, ErrSymlinkNotAllowed) {
+				if qErr := t.quarantineSymlink(c.path, c.name, toAgent); qErr != nil {
+					return nil, qErr
+				}
+				continue
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
 				continue
 			}
 			return nil, err
@@ -283,6 +343,9 @@ func (t *LocalTransport) Ack(ctx context.Context, ref EnvelopeRef) (EnvelopeRef,
 	}
 	if filepath.Clean(ref.Path) != inboxPath {
 		return EnvelopeRef{}, ErrInvalidPath
+	}
+	if err := checkRegularSource(inboxPath); err != nil {
+		return EnvelopeRef{}, err
 	}
 
 	processedPath, err := ResolveSafeChild(t.folderDir(FolderProcessed), ref.Filename)
@@ -330,6 +393,9 @@ func (t *LocalTransport) DeadLetter(ctx context.Context, ref EnvelopeRef, rec De
 	}
 	if filepath.Clean(ref.Path) != srcPath {
 		return EnvelopeRef{}, ErrInvalidPath
+	}
+	if err := checkRegularSource(srcPath); err != nil {
+		return EnvelopeRef{}, err
 	}
 
 	deadDir := t.folderDir(FolderDeadLetter)
@@ -426,6 +492,9 @@ func (t *LocalTransport) Drop(ctx context.Context, ref EnvelopeRef) error {
 	if filepath.Clean(ref.Path) != inboxPath {
 		return ErrInvalidPath
 	}
+	if err := checkRegularSource(inboxPath); err != nil {
+		return err
+	}
 
 	tmpPath, err := t.claimFile(inboxPath, "drop")
 	if err != nil {
@@ -491,23 +560,19 @@ func (t *LocalTransport) List(ctx context.Context, filter ListFilter) ([]StoredM
 			if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") {
 				continue
 			}
-			info, err := entry.Info()
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				return nil, err
-			}
 			fullPath, err := ResolveSafeChild(dir, name)
 			if err != nil {
 				continue
 			}
-			raw, err := readLimitedFile(fullPath, message.MaxRawMessageBytes+1)
+			info, err := os.Lstat(fullPath)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
 				return nil, err
+			}
+			if info.IsDir() {
+				continue
 			}
 
 			sm := StoredMessage{
@@ -520,16 +585,34 @@ func (t *LocalTransport) List(ctx context.Context, filter ListFilter) ([]StoredM
 				},
 			}
 
-			msg, parseErr := message.Parse(raw)
-			if parseErr != nil {
-				sm.ParseError = parseErr.Error()
+			if info.Mode()&os.ModeSymlink != 0 {
+				sm.ParseError = ErrSymlinkNotAllowed.Error()
+			} else if !info.Mode().IsRegular() {
+				continue
 			} else {
-				sm.Message = &msg
-				sm.Ref.ID = msg.ID
+				raw, err := readLimitedFileNoFollow(fullPath, message.MaxRawMessageBytes+1)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
+						continue
+					}
+					if errors.Is(err, ErrSymlinkNotAllowed) {
+						sm.ParseError = ErrSymlinkNotAllowed.Error()
+					} else {
+						return nil, err
+					}
+				} else {
+					msg, parseErr := message.Parse(raw)
+					if parseErr != nil {
+						sm.ParseError = parseErr.Error()
+					} else {
+						sm.Message = &msg
+						sm.Ref.ID = msg.ID
+					}
+				}
 			}
 
 			if folder == FolderDeadLetter {
-				if errBytes, err := os.ReadFile(fullPath + ".err"); err == nil {
+				if errBytes, err := readLimitedFileNoFollow(fullPath+".err", message.MaxRawMessageBytes+1); err == nil {
 					var rec DeadLetterRecord
 					if json.Unmarshal(errBytes, &rec) == nil {
 						sm.DeadLetter = &rec
@@ -603,13 +686,91 @@ func normalizeFolders(in []Folder) ([]Folder, error) {
 	return out, nil
 }
 
-func readLimitedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+func checkRegularSource(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxBytes))
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !info.Mode().IsRegular() {
+		return ErrInvalidPath
+	}
+	return nil
+}
+
+// quarantineSymlink atomically removes a symlink from inbox/ without following its target
+// and records a safe placeholder + .err sidecar in dead-letter/.
+func (t *LocalTransport) quarantineSymlink(srcPath, filename, agent string) error {
+	tmpPath, err := t.claimFile(srcPath, "symlink")
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+
+	deadDir := t.folderDir(FolderDeadLetter)
+	targetPath, err := ResolveSafeChild(deadDir, filename)
+	if err != nil {
+		return err
+	}
+
+	placeholder := []byte("rejected symlink removed without following target\n")
+	finalPath := targetPath
+	err = WriteFileAtomicNoClobber(t.tmpDir(), finalPath, placeholder, t.cfg.FilePerm)
+	if err != nil {
+		if !errors.Is(err, ErrAlreadyExists) {
+			return err
+		}
+		written := false
+		for attempt := 0; attempt < 8; attempt++ {
+			suffixedName, sErr := deadLetterCollisionName(filename)
+			if sErr != nil {
+				return sErr
+			}
+			candPath, rErr := ResolveSafeChild(deadDir, suffixedName)
+			if rErr != nil {
+				return rErr
+			}
+			wErr := WriteFileAtomicNoClobber(t.tmpDir(), candPath, placeholder, t.cfg.FilePerm)
+			if wErr == nil {
+				finalPath = candPath
+				written = true
+				break
+			}
+			if !errors.Is(wErr, ErrAlreadyExists) {
+				return wErr
+			}
+		}
+		if !written {
+			return ErrAlreadyExists
+		}
+	}
+
+	rec := DeadLetterRecord{
+		Code:       "SYMLINK_REJECTED",
+		Reason:     "symlink in inbox rejected without following target",
+		Agent:      agent,
+		SourceFile: filename,
+		RecordedAt: time.Now().UTC(),
+	}
+	recBytes, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := WriteFileAtomic(t.tmpDir(), finalPath+".err", recBytes, t.cfg.FilePerm); err != nil {
+		return err
+	}
+	syncDir(deadDir)
+	return nil
 }
 
 func deadLetterCollisionName(filename string) (string, error) {

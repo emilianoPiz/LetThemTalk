@@ -9,8 +9,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
-	"github.com/emilianopizzuti/letThemTalk/internal/transport"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/transport"
 )
 
 type ThreadSummary struct {

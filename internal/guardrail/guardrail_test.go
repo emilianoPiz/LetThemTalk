@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
 )
 
 func sampleMessage(id string, hop, maxHops int, body string) message.Message {
@@ -484,5 +484,122 @@ func TestPipeline_EvaluateInboundAndPrepareOutbound(t *testing.T) {
 	fwd, err := p.PrepareOutbound(ctx, sampleMessage("msg-fwd", 0, 2, "hi"), true)
 	if err != nil || fwd.HopCount != 1 {
 		t.Fatalf("expected forwarded HopCount=1, got (%d, %v)", fwd.HopCount, err)
+	}
+}
+
+func TestEffectiveLockTTL(t *testing.T) {
+	if got := EffectiveLockTTL(0, 30*time.Second); got != DefaultLockTTL {
+		t.Fatalf("got %v, want %v", got, DefaultLockTTL)
+	}
+	if got := EffectiveLockTTL(5*time.Minute, 10*time.Minute); got != 10*time.Minute+HookLockTTLMargin {
+		t.Fatalf("got %v, want %v", got, 10*time.Minute+HookLockTTLMargin)
+	}
+	if got := EffectiveLockTTL(time.Minute, 45*time.Second); got != 45*time.Second+HookLockTTLMargin {
+		t.Fatalf("got %v, want %v", got, 45*time.Second+HookLockTTLMargin)
+	}
+}
+
+func TestFileDedupStore_RenewKeepsLeaseAlive(t *testing.T) {
+	dir := t.TempDir()
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	ttl := time.Minute
+	store1, err := NewFileDedupStore(dir, ttl, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store2, err := NewFileDedupStore(dir, ttl, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	id := "msg-renew-1"
+
+	if err := store1.Renew(ctx, id); !errors.Is(err, ErrLockNotHeld) {
+		t.Fatalf("Renew before Claim err = %v, want ErrLockNotHeld", err)
+	}
+
+	st, err := store1.Claim(ctx, id)
+	if err != nil || st != ClaimAcquired {
+		t.Fatalf("Claim: (%v, %v)", st, err)
+	}
+
+	// Advance 40s and renew twice (total 80s > original 60s TTL); store2 must still see ClaimInFlight.
+	advance(40 * time.Second)
+	if err := store1.Renew(ctx, id); err != nil {
+		t.Fatalf("first Renew: %v", err)
+	}
+	advance(40 * time.Second)
+	if err := store1.Renew(ctx, id); err != nil {
+		t.Fatalf("second Renew: %v", err)
+	}
+
+	st, err = store2.Claim(ctx, id)
+	if err != nil || st != ClaimInFlight {
+		t.Fatalf("store2.Claim while lease renewed: got (%v, %v), want ClaimInFlight", st, err)
+	}
+
+	// Stop renewing and advance past TTL -> store2 recovers stale lock.
+	advance(65 * time.Second)
+	st, err = store2.Claim(ctx, id)
+	if err != nil || st != ClaimAcquired {
+		t.Fatalf("store2.Claim after lease expired: got (%v, %v), want ClaimAcquired", st, err)
+	}
+
+	// store1 must not be able to renew after releasing its in-flight claim.
+	if err := store1.Release(ctx, id); err != nil {
+		t.Fatalf("store1.Release: %v", err)
+	}
+	if err := store1.Renew(ctx, id); !errors.Is(err, ErrLockNotHeld) {
+		t.Fatalf("Renew after Release err = %v, want ErrLockNotHeld", err)
+	}
+}
+
+func TestFileDedupStore_SeedSkipsSymlinks(t *testing.T) {
+	base := t.TempDir()
+	dedupDir := filepath.Join(base, "dedup")
+	processedDir := filepath.Join(base, "processed")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{processedDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outsideMsg := sampleMessage("msg-sym-seed", 0, 5, "external")
+	outsideFile := filepath.Join(outsideDir, "msg-sym-seed.md")
+	if err := os.WriteFile(outsideFile, formatRawMessage(outsideMsg), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(processedDir, "msg-sym-seed.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewFileDedupStore(dedupDir, time.Minute, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := store.Seed(context.Background(), processedDir)
+	if err != nil {
+		t.Fatalf("Seed failed: %v", err)
+	}
+	if seeded != 0 {
+		t.Fatalf("expected 0 seeded from symlink, got %d", seeded)
+	}
+	has, err := store.Has(context.Background(), "msg-sym-seed")
+	if err != nil || has {
+		t.Fatalf("expected symlink message not to be seeded, has=%v err=%v", has, err)
 	}
 }

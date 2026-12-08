@@ -11,9 +11,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/guardrail"
-	"github.com/emilianopizzuti/letThemTalk/internal/message"
-	"github.com/emilianopizzuti/letThemTalk/internal/transport"
+	"github.com/emilianoPiz/LetThemTalk/internal/guardrail"
+	"github.com/emilianoPiz/LetThemTalk/internal/message"
+	"github.com/emilianoPiz/LetThemTalk/internal/transport"
 )
 
 type sendResult struct {
@@ -148,7 +148,7 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
 		return 1
 	}
-	dedup, err := a.newDedup(busDir)
+	dedup, err := a.newDedup(busDir, guardrail.DefaultLockTTL)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
 		return 1

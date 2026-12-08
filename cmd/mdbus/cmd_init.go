@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/transport"
+	"github.com/emilianoPiz/LetThemTalk/internal/guardrail"
+	"github.com/emilianoPiz/LetThemTalk/internal/transport"
 )
 
 // BusState viene persistito atomicamente in <busDir>/.state/bus.json da `mdbus init`.
@@ -45,7 +46,7 @@ func (a *App) runInit(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	if _, err := a.newDedup(busDir); err != nil {
+	if _, err := a.newDedup(busDir, guardrail.DefaultLockTTL); err != nil {
 		fmt.Fprintf(a.stderr, "mdbus init: %v\n", err)
 		return 1
 	}

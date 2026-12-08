@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emilianopizzuti/letThemTalk/internal/guardrail"
-	"github.com/emilianopizzuti/letThemTalk/internal/transport"
+	"github.com/emilianoPiz/LetThemTalk/internal/guardrail"
+	"github.com/emilianoPiz/LetThemTalk/internal/transport"
 )
 
 // Run è il punto di ingresso testabile della CLI invocato da main() e da cli_test.go.
@@ -26,7 +26,7 @@ type App struct {
 	stdout       io.Writer
 	stderr       io.Writer
 	newTransport func(busDir string) (transport.Transport, error)
-	newDedup     func(busDir string) (guardrail.DedupStore, error)
+	newDedup     func(busDir string, lockTTL time.Duration) (guardrail.DedupStore, error)
 }
 
 // NewApp costruisce un'istanza App con le factory predefinite per LocalTransport e FileDedupStore.
@@ -49,9 +49,9 @@ func NewApp(stdin io.Reader, stdout, stderr io.Writer) *App {
 				RootDir: busDir,
 			})
 		},
-		newDedup: func(busDir string) (guardrail.DedupStore, error) {
+		newDedup: func(busDir string, lockTTL time.Duration) (guardrail.DedupStore, error) {
 			dedupDir := filepath.Join(busDir, transport.DirInternalState, "dedup")
-			return guardrail.NewFileDedupStore(dedupDir, 5*time.Minute, time.Now)
+			return guardrail.NewFileDedupStore(dedupDir, lockTTL, time.Now)
 		},
 	}
 }
@@ -124,13 +124,29 @@ func (a *App) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 }
 
 // isBusInitialized verifica che il bus sia stato inizializzato prima di invocare newDedup,
-// evitando la creazione accidentale di .state/dedup/ su un bus non inizializzato.
+// evitando la creazione accidentale di .state/dedup/ su un bus non inizializzato,
+// ma riconoscendo anche un bus clonato da Git con solo alcune sottocartelle o bus.json.
 func isBusInitialized(busDir string) bool {
+	rootInfo, err := os.Stat(busDir)
+	if err != nil || !rootInfo.IsDir() {
+		return false
+	}
 	stateFile := filepath.Join(busDir, transport.DirInternalState, "bus.json")
-	if info, err := os.Stat(stateFile); err == nil && !info.IsDir() {
+	if info, err := os.Lstat(stateFile); err == nil && info.Mode().IsRegular() {
 		return true
 	}
-	inboxInfo, inboxErr := os.Stat(filepath.Join(busDir, string(transport.FolderInbox)))
-	outboxInfo, outboxErr := os.Stat(filepath.Join(busDir, string(transport.FolderOutbox)))
-	return inboxErr == nil && inboxInfo.IsDir() && outboxErr == nil && outboxInfo.IsDir()
+	markers := []string{
+		filepath.Join(busDir, string(transport.FolderInbox)),
+		filepath.Join(busDir, string(transport.FolderOutbox)),
+		filepath.Join(busDir, string(transport.FolderProcessed)),
+		filepath.Join(busDir, string(transport.FolderDeadLetter)),
+		filepath.Join(busDir, transport.DirInternalState),
+		filepath.Join(busDir, transport.DirInternalState, "dedup"),
+	}
+	for _, dir := range markers {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
