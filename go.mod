@@ -1,3 +1,3 @@
-module github.com/emilianopizzuti/mdbus
+module github.com/emilianopizzuti/letThemTalk
 
 go 1.22
