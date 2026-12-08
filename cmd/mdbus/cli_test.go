@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,11 +37,27 @@ func TestHelperHookProcess(t *testing.T) {
 		os.Exit(1)
 	}
 	if mode == "sleep" {
+		if readyFile := os.Getenv("MDBUS_TEST_HOOK_READY_FILE"); readyFile != "" {
+			if err := os.WriteFile(readyFile, []byte("ready\n"), 0o600); err != nil {
+				os.Exit(5)
+			}
+		}
 		ms, _ := strconv.Atoi(os.Getenv("MDBUS_TEST_HOOK_SLEEP_MS"))
 		if ms <= 0 {
 			ms = 100
 		}
 		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	if mode == "count" {
+		countFile := os.Getenv("MDBUS_TEST_HOOK_COUNT_FILE")
+		if countFile != "" {
+			rawCount, _ := os.ReadFile(countFile)
+			n, _ := strconv.Atoi(strings.TrimSpace(string(rawCount)))
+			n++
+			if err := os.WriteFile(countFile, []byte(strconv.Itoa(n)), 0o600); err != nil {
+				os.Exit(6)
+			}
+		}
 	}
 	if mode == "fail-once" {
 		countFile := os.Getenv("MDBUS_TEST_HOOK_COUNT_FILE")
@@ -74,6 +91,7 @@ func TestHelperHookProcess(t *testing.T) {
 		"MDBUS_MAX_HOPS":    os.Getenv("MDBUS_MAX_HOPS"),
 		"MDBUS_STATUS":      os.Getenv("MDBUS_STATUS"),
 		"MDBUS_BODY_SHA256": os.Getenv("MDBUS_BODY_SHA256"),
+		"MDBUS_BUS_DIR":     os.Getenv("MDBUS_BUS_DIR"),
 	}
 
 	_, hasHMACKey := os.LookupEnv("MDBUS_HMAC_KEY")
@@ -1482,5 +1500,382 @@ func TestCLI_InvalidSignatureDoesNotPoisonDedupOrClearRetryState(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderProcessed), id+".md")); err != nil {
 		t.Fatalf("expected %s.md in processed/: %v", id, err)
+	}
+}
+
+type ackFailTransport struct {
+	*transport.LocalTransport
+	ackErr error
+}
+
+func (a *ackFailTransport) Ack(context.Context, transport.EnvelopeRef) (transport.EnvelopeRef, error) {
+	return transport.EnvelopeRef{}, a.ackErr
+}
+
+func TestWatchBusValidityPreCheck(t *testing.T) {
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+
+	// 1. --bus "" -> exit 2
+	if code := Run(ctx, []string{
+		"watch", "--bus", "", "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for empty --bus, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	// 2. Non-existent --bus -> exit 1, directory does NOT exist afterward
+	nonExistent := filepath.Join(t.TempDir(), "does-not-exist")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", nonExistent, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for non-existent --bus, got %d (stderr=%s)", code, stderr.String())
+	}
+	if _, err := os.Lstat(nonExistent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected non-existent --bus dir not to be created, err=%v", err)
+	}
+
+	// 3. Partial directory containing ONLY inbox/ -> exit 1, no other dirs created
+	partialDir := filepath.Join(t.TempDir(), "partial-inbox-only")
+	if err := os.MkdirAll(filepath.Join(partialDir, string(transport.FolderInbox)), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", partialDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for partial bus with only inbox/, got %d (stderr=%s)", code, stderr.String())
+	}
+	for _, rel := range []string{
+		transport.DirInternalState,
+		filepath.Join(transport.DirInternalState, "dedup"),
+		filepath.Join(transport.DirInternalState, "retries"),
+		transport.DirTemp,
+		string(transport.FolderOutbox),
+		string(transport.FolderProcessed),
+		string(transport.FolderDeadLetter),
+	} {
+		if _, err := os.Lstat(filepath.Join(partialDir, rel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s not to be created on partial bus, err=%v", rel, err)
+		}
+	}
+
+	// 4. Directory with ALL 7 required subdirs and NO bus.json -> exit 0 (--once)
+	allDirsBus := filepath.Join(t.TempDir(), "all-dirs-no-busjson")
+	for _, rel := range []string{
+		transport.DirTemp,
+		transport.DirInternalState,
+		filepath.Join(transport.DirInternalState, "dedup"),
+		string(transport.FolderInbox),
+		string(transport.FolderOutbox),
+		string(transport.FolderProcessed),
+		string(transport.FolderDeadLetter),
+	} {
+		if err := os.MkdirAll(filepath.Join(allDirsBus, rel), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", allDirsBus, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 for bus with all 7 subdirs and no bus.json, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	// 5. Directory with ONLY .state/bus.json (regular file) -> exit 0 (--once)
+	busJSONOnly := filepath.Join(t.TempDir(), "busjson-only")
+	if err := os.MkdirAll(filepath.Join(busJSONOnly, transport.DirInternalState), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(busJSONOnly, transport.DirInternalState, "bus.json"), []byte(`{"schema_version":1}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", busJSONOnly, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 for bus with only .state/bus.json, got %d (stderr=%s)", code, stderr.String())
+	}
+}
+
+func TestWatchContextCancelDoesNotCountRetry(t *testing.T) {
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	const msgID = "msg-cancel-no-retry"
+	if code := Run(context.Background(), []string{
+		"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", msgID, "--body", "cancel during hook",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("send failed: %s", stderr.String())
+	}
+
+	readyFile := filepath.Join(t.TempDir(), "hook.ready")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "sleep")
+	t.Setenv("MDBUS_TEST_HOOK_SLEEP_MS", "3000")
+	t.Setenv("MDBUS_TEST_HOOK_READY_FILE", readyFile)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout.Reset()
+	stderr.Reset()
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(ctx, []string{
+			"watch", "--bus", busDir, "--agent", "bob",
+			"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+			"--max-hook-retries", "1",
+			"--retry-backoff", "0s",
+			"--hook-timeout", "5s",
+			"--interval", "20ms",
+			"--json",
+		}, nil, &stdout, &stderr)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			ready = true
+			break
+		}
+		select {
+		case code := <-done:
+			t.Fatalf("watch exited early with code %d before hook became ready (stderr=%s)", code, stderr.String())
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("timed out waiting for hook ready file %s", readyFile)
+	}
+
+	cancel()
+
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch to exit after context cancellation")
+	}
+	if code != 0 {
+		t.Fatalf("expected watch exit 0 on context cancel, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderInbox), msgID+".md")); err != nil {
+		t.Fatalf("expected %s.md to remain in inbox/: %v", msgID, err)
+	}
+	if _, err := os.Lstat(filepath.Join(busDir, string(transport.FolderDeadLetter), msgID+".md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s.md NOT to be in dead-letter/, err=%v", msgID, err)
+	}
+	retriesDir := filepath.Join(busDir, transport.DirInternalState, "retries")
+	if entries, err := os.ReadDir(retriesDir); err == nil && len(entries) != 0 {
+		t.Fatalf("expected 0 retry state files in %s, got %d", retriesDir, len(entries))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected error reading %s: %v", retriesDir, err)
+	}
+}
+
+func TestWatchAckFailureCommitsDedupAndDoesNotRerunHook(t *testing.T) {
+	ctx := context.Background()
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var initOut, initErr bytes.Buffer
+	if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &initOut, &initErr); code != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	const msgID = "msg-ack-fail-1"
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", msgID, "--body", "ack error payload",
+	}, nil, &initOut, &initErr); code != 0 {
+		t.Fatalf("send failed: %s", initErr.String())
+	}
+
+	countFile := filepath.Join(t.TempDir(), "hook-count.txt")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "count")
+	t.Setenv("MDBUS_TEST_HOOK_COUNT_FILE", countFile)
+
+	var stdout, stderr bytes.Buffer
+	app := NewApp(nil, &stdout, &stderr)
+	app.newTransport = func(dir string) (transport.Transport, error) {
+		lt, err := transport.NewLocalTransport(transport.LocalConfig{RootDir: dir})
+		if err != nil {
+			return nil, err
+		}
+		return &ackFailTransport{
+			LocalTransport: lt,
+			ackErr:         errors.New("simulated ack disk error"),
+		}, nil
+	}
+
+	// First run: hook runs once, Ack fails, dedup is committed, ack_error emitted.
+	code := app.Execute(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once", "--json",
+	})
+	if code != 0 {
+		t.Fatalf("first watch failed (exit %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "simulated ack disk error") {
+		t.Fatalf("expected stderr to contain simulated ack disk error, got %q", stderr.String())
+	}
+	out1 := stdout.String()
+	if !strings.Contains(out1, `"event":"ack_error"`) || !strings.Contains(out1, `"code":"ACK_ERROR"`) {
+		t.Fatalf("expected stdout JSON to contain ack_error and ACK_ERROR, got %q", out1)
+	}
+
+	dedup, err := guardrail.NewFileDedupStore(filepath.Join(busDir, transport.DirInternalState, "dedup"), time.Minute, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has, err := dedup.Has(ctx, msgID)
+	if err != nil || !has {
+		t.Fatalf("expected dedup to mark %s as seen, has=%v err=%v", msgID, has, err)
+	}
+
+	// Second run: message is seen in dedup, so hook MUST NOT rerun.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Execute(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once", "--json",
+	})
+	if code != 0 {
+		t.Fatalf("second watch failed (exit %d): %s", code, stderr.String())
+	}
+
+	rawCount, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read count file: %v", err)
+	}
+	if got := strings.TrimSpace(string(rawCount)); got != "1" {
+		t.Fatalf("expected hook to run exactly once (count=1), got %q", got)
+	}
+}
+
+func TestWatchSkipsUnreadableInboxFile(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("skipping unreadable file test on windows or when running as root")
+	}
+	ctx := context.Background()
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var stdout, stderr bytes.Buffer
+	if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-good", "--body", "good message",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("send failed: %s", stderr.String())
+	}
+
+	badPath := filepath.Join(busDir, string(transport.FolderInbox), "msg-bad.md")
+	if err := os.WriteFile(badPath, []byte("unreadable\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(badPath, 0o640)
+	})
+
+	outFile := filepath.Join(t.TempDir(), "unreadable-hook-out.json")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "capture")
+	t.Setenv("MDBUS_TEST_HOOK_OUT", outFile)
+
+	stdout.Reset()
+	stderr.Reset()
+	code := Run(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("watch --once failed (exit %d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderProcessed), "msg-good.md")); err != nil {
+		t.Fatalf("expected msg-good.md in processed/: %v", err)
+	}
+	capturedRaw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read hook output: %v", err)
+	}
+	var captured capturedHookPayload
+	if err := json.Unmarshal(capturedRaw, &captured); err != nil {
+		t.Fatalf("unmarshal hook output: %v", err)
+	}
+	if captured.Input.Metadata.ID != "msg-good" {
+		t.Fatalf("expected msg-good processed by hook, got %q", captured.Input.Metadata.ID)
+	}
+}
+
+func TestWatchHookEnvIncludesBusDir(t *testing.T) {
+	ctx := context.Background()
+	busDir := filepath.Join(t.TempDir(), "bus")
+	absBusDir, err := filepath.Abs(busDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--id", "msg-busdir-env", "--body", "check bus dir env",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("send failed: %s", stderr.String())
+	}
+
+	outFile := filepath.Join(t.TempDir(), "busdir-hook-out.json")
+	t.Setenv("MDBUS_BUS_DIR", "/wrong/path")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "capture")
+	t.Setenv("MDBUS_TEST_HOOK_OUT", outFile)
+
+	stdout.Reset()
+	stderr.Reset()
+	code := Run(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("watch --once failed (exit %d): %s", code, stderr.String())
+	}
+
+	capturedRaw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read hook output: %v", err)
+	}
+	var captured capturedHookPayload
+	if err := json.Unmarshal(capturedRaw, &captured); err != nil {
+		t.Fatalf("unmarshal hook output: %v", err)
+	}
+	if captured.Env["MDBUS_BUS_DIR"] != absBusDir {
+		t.Fatalf("expected MDBUS_BUS_DIR=%q, got %q", absBusDir, captured.Env["MDBUS_BUS_DIR"])
+	}
+	if captured.Env["MDBUS_BUS_DIR"] != captured.Input.BusDir {
+		t.Fatalf("expected MDBUS_BUS_DIR (%q) == Input.BusDir (%q)", captured.Env["MDBUS_BUS_DIR"], captured.Input.BusDir)
 	}
 }

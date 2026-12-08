@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -535,12 +536,104 @@ func TestGitCloneMissingSubdirectoriesAutoCreated(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(root, string(FolderProcessed)), 0o750); err != nil {
 			t.Fatal(err)
 		}
+		if err := ValidateBusDir(root); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("ValidateBusDir err = %v, want ErrNotInitialized", err)
+		}
 		tr, err := NewLocalTransport(LocalConfig{RootDir: root})
 		if err != nil {
 			t.Fatalf("NewLocalTransport failed: %v", err)
 		}
-		if _, err := tr.Send(ctx, sampleMessage("msg-git-2", "alpha", "beta", "thr-git")); err != nil {
-			t.Fatalf("Send failed with partial folder: %v", err)
+		if _, err := tr.Send(ctx, sampleMessage("msg-git-2", "alpha", "beta", "thr-git")); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("Send err = %v, want ErrNotInitialized", err)
+		}
+		for _, dir := range []string{
+			filepath.Join(root, DirTemp),
+			filepath.Join(root, DirInternalState),
+			filepath.Join(root, string(FolderInbox)),
+			filepath.Join(root, string(FolderOutbox)),
+			filepath.Join(root, string(FolderDeadLetter)),
+		} {
+			if _, sErr := os.Lstat(dir); !errors.Is(sErr, os.ErrNotExist) {
+				t.Fatalf("expected %s NOT to be created, Lstat err=%v", dir, sErr)
+			}
+		}
+	})
+
+	t.Run("only_inbox_without_bus_json_rejected", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "only-inbox")
+		if err := os.MkdirAll(filepath.Join(root, string(FolderInbox)), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateBusDir(root); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("ValidateBusDir err = %v, want ErrNotInitialized", err)
+		}
+		tr, err := NewLocalTransport(LocalConfig{RootDir: root})
+		if err != nil {
+			t.Fatalf("NewLocalTransport failed: %v", err)
+		}
+		if _, err := tr.Send(ctx, sampleMessage("msg-git-inbox-only", "alpha", "beta", "thr-git")); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("Send err = %v, want ErrNotInitialized", err)
+		}
+		if _, err := tr.Poll(ctx, "beta"); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("Poll err = %v, want ErrNotInitialized", err)
+		}
+		for _, dir := range []string{
+			filepath.Join(root, DirTemp),
+			filepath.Join(root, DirInternalState),
+			filepath.Join(root, string(FolderOutbox)),
+			filepath.Join(root, string(FolderProcessed)),
+			filepath.Join(root, string(FolderDeadLetter)),
+		} {
+			if _, sErr := os.Lstat(dir); !errors.Is(sErr, os.ErrNotExist) {
+				t.Fatalf("expected %s NOT to be created, Lstat err=%v", dir, sErr)
+			}
+		}
+	})
+
+	t.Run("all_required_dirs_without_bus_json_valid", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "all-dirs-no-bus-json")
+		for _, rel := range requiredBusSubdirs {
+			if err := os.MkdirAll(filepath.Join(root, rel), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ValidateBusDir(root); err != nil {
+			t.Fatalf("ValidateBusDir failed: %v", err)
+		}
+		tr, err := NewLocalTransport(LocalConfig{RootDir: root})
+		if err != nil {
+			t.Fatalf("NewLocalTransport failed: %v", err)
+		}
+		if _, err := tr.Send(ctx, sampleMessage("msg-all-dirs", "alpha", "beta", "thr-git")); err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		envs, err := tr.Poll(ctx, "beta")
+		if err != nil || len(envs) != 1 || envs[0].Ref.ID != "msg-all-dirs" {
+			t.Fatalf("Poll failed: envs=%d err=%v", len(envs), err)
+		}
+	})
+
+	t.Run("bus_json_symlink_without_all_dirs_rejected", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "symlink-bus-json")
+		if err := os.MkdirAll(filepath.Join(root, DirInternalState), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "real-bus.json")
+		if err := os.WriteFile(target, []byte(`{"schema_version":1}`), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(root, DirInternalState, "bus.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateBusDir(root); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("ValidateBusDir err = %v, want ErrNotInitialized", err)
+		}
+		tr, err := NewLocalTransport(LocalConfig{RootDir: root})
+		if err != nil {
+			t.Fatalf("NewLocalTransport failed: %v", err)
+		}
+		if _, err := tr.Send(ctx, sampleMessage("msg-sym-bus-json", "alpha", "beta", "thr-git")); !errors.Is(err, ErrNotInitialized) {
+			t.Fatalf("Send err = %v, want ErrNotInitialized", err)
 		}
 	})
 
@@ -875,4 +968,33 @@ func TestDeadLetterRollbackAndSidecarConsistency(t *testing.T) {
 			t.Fatalf("path mismatch: %s vs %s", items[0].Ref.Path, dlRef.Path)
 		}
 	})
+}
+
+func TestPollSkipsUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o000 does not block reads on windows or as root")
+	}
+	ctx := context.Background()
+	tr, root := newTestTransport(t, false)
+
+	if _, err := tr.Send(ctx, sampleMessage("msg-readable", "alpha", "beta", "thr-poll")); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+
+	unreadablePath := filepath.Join(root, string(FolderInbox), "msg-unreadable.md")
+	if err := os.WriteFile(unreadablePath, []byte("secret"), 0o640); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if err := os.Chmod(unreadablePath, 0o000); err != nil {
+		t.Fatalf("Chmod failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o640) })
+
+	envs, err := tr.Poll(ctx, "beta")
+	if err != nil {
+		t.Fatalf("Poll failed: %v", err)
+	}
+	if len(envs) != 1 || envs[0].Ref.ID != "msg-readable" {
+		t.Fatalf("unexpected envelopes: %+v", envs)
+	}
 }

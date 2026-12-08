@@ -128,29 +128,7 @@ func (a *App) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 // evitando la creazione accidentale di .state/dedup/ su un bus non inizializzato,
 // ma riconoscendo anche un bus clonato da Git con solo alcune sottocartelle o bus.json.
 func isBusInitialized(busDir string) bool {
-	if transport.ValidateSubdirNoSymlink(busDir, "") != nil {
-		return false
-	}
-	if transport.ValidateSubdirNoSymlink(busDir, transport.DirInternalState) == nil {
-		stateFile := filepath.Join(busDir, transport.DirInternalState, "bus.json")
-		if info, err := os.Lstat(stateFile); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-			return true
-		}
-	}
-	markers := []string{
-		string(transport.FolderInbox),
-		string(transport.FolderOutbox),
-		string(transport.FolderProcessed),
-		string(transport.FolderDeadLetter),
-		transport.DirInternalState,
-		filepath.Join(transport.DirInternalState, "dedup"),
-	}
-	for _, rel := range markers {
-		if transport.ValidateSubdirNoSymlink(busDir, rel) == nil {
-			return true
-		}
-	}
-	return false
+	return transport.ValidateBusDir(busDir) == nil
 }
 
 const maxHMACKeyBytes = 64 << 10

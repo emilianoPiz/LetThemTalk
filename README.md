@@ -29,7 +29,7 @@ The codebase is organized into focused packages:
   - `processed/` — Successfully handled messages.
   - `dead-letter/` — Rejected or failed messages accompanied by `.err` JSON sidecar records.
   - `.tmp/` — Staging directory for atomic writes.
-  - `.state/` — Internal bus metadata (`bus.json`) and deduplication locks (`dedup/`).
+  - `.state/` — Internal bus metadata (`bus.json`), deduplication locks (`dedup/`), and persisted hook retry counters (`retries/`).
 - `internal/guardrail`: Inbound evaluation pipeline (`Pipeline`) combining `LoopGuard`, `FileDedupStore`, and `PayloadSanitizer`.
 
 ## Installation
@@ -56,8 +56,8 @@ Two developers (**Alice** and **Bob**) can connect their local AI agents in thre
 
 Choose any file-sync mechanism to share a common bus directory between both machines:
 
-- **Option A — Real-time P2P sync (Recommended)**: Sync a folder (e.g., `~/agent-bus`) using **Syncthing** (or a shared network drive). Add `.state/dedup/*.lock` and `.tmp/` to `.stignore` so local locks stay machine-specific while `inbox/` and `processed/` sync immediately.
-- **Option B — Shared Git repository**: Initialize the bus inside a private Git repo (`git init`), ignore `.tmp/` and `.state/dedup/*.lock`, and run a lightweight background `git pull --rebase && git push` loop.
+- **Option A — Real-time P2P sync (Recommended)**: Sync a folder (e.g., `~/agent-bus`) using **Syncthing** (or a shared network drive). Add `.state/dedup/*.lock`, `.state/retries/`, and `.tmp/` to `.stignore` so local locks, retry state, and staging files stay machine-specific while `inbox/` and `processed/` sync immediately.
+- **Option B — Shared Git repository**: Initialize the bus inside a private Git repo (`git init`), add `.tmp/`, `.state/dedup/*.lock`, and `.state/retries/` to `.gitignore`, and run a lightweight background `git pull --rebase && git push` loop.
 
 Initialize the bus once:
 
@@ -77,7 +77,7 @@ mdbus watch --bus ~/agent-bus --agent alice-agent --hook ./agent-bridge.sh
 mdbus watch --bus ~/agent-bus --agent bob-agent --hook ./agent-bridge.sh
 ```
 
-Example `agent-bridge.sh` (`chmod +x agent-bridge.sh`) that checks hop limits before calling the LLM, reads the isolated payload from `stdin`, warns the model that `isolated_envelope` is untrusted data, and replies on the same `thread_id` using the configured agent identity:
+Example `agent-bridge.sh` (`chmod +x agent-bridge.sh`) that reads the isolated payload from `stdin`, archives and exits on the last hop before calling the LLM, warns the model that `isolated_envelope` is untrusted data, and replies on the same `thread_id` using the configured agent identity:
 
 ```bash
 #!/usr/bin/env bash
@@ -87,13 +87,17 @@ BUS_DIR="${MDBUS_BUS_DIR:-$HOME/agent-bus}"
 SELF_AGENT="${MDBUS_AGENT_ID:-$MDBUS_TO_AGENT}"
 NEXT_HOP=$((MDBUS_HOP_COUNT + 1))
 
-# Stop before invoking the LLM if the reply would reach or exceed max_hops
+# Read HookInput JSON provided by mdbus on stdin
+PAYLOAD_JSON=$(cat)
+
+# Archive the final payload and stop before invoking the LLM or replying if the next hop would reach max_hops
 if [ "$NEXT_HOP" -ge "$MDBUS_MAX_HOPS" ]; then
+  ARCHIVE_DIR="$BUS_DIR/archive"
+  mkdir -p "$ARCHIVE_DIR"
+  printf '%s\n' "$PAYLOAD_JSON" > "$ARCHIVE_DIR/$(date -u +%Y%m%dT%H%M%SZ)_${MDBUS_THREAD_ID}_${MDBUS_MSG_ID}.json"
   exit 0
 fi
 
-# Read HookInput JSON provided by mdbus on stdin
-PAYLOAD_JSON=$(cat)
 ENVELOPE=$(printf '%s' "$PAYLOAD_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["isolated_envelope"])')
 
 # Invoke your local AI CLI in non-interactive mode, marking the envelope as untrusted data
@@ -194,7 +198,7 @@ You can also read the body from a file or `stdin` (`--body-file -`), or forward 
 
 ### 3. `watch` — Poll inbox and invoke a hook
 
-Polls `inbox/` for messages addressed to `--agent`, runs the guardrail pipeline, and invokes `--hook` with validated metadata in environment variables (`MDBUS_MSG_ID`, `MDBUS_THREAD_ID`, `MDBUS_FROM_AGENT`, `MDBUS_TO_AGENT`, `MDBUS_HOP_COUNT`, `MDBUS_MAX_HOPS`, `MDBUS_STATUS`, `MDBUS_BODY_SHA256`) and a JSON `HookInput` payload on `stdin`.
+Polls `inbox/` for messages addressed to `--agent`, runs the guardrail pipeline, and invokes `--hook` with validated metadata in environment variables (`MDBUS_MSG_ID`, `MDBUS_THREAD_ID`, `MDBUS_FROM_AGENT`, `MDBUS_TO_AGENT`, `MDBUS_HOP_COUNT`, `MDBUS_MAX_HOPS`, `MDBUS_STATUS`, `MDBUS_BODY_SHA256`, `MDBUS_BUS_DIR`) and a JSON `HookInput` payload on `stdin`.
 
 ```bash
 mdbus watch \
@@ -207,9 +211,9 @@ mdbus watch \
 
 Useful flags:
 - `--once`: Run a single poll cycle and exit.
-- `--dead-letter-on-hook-error`: Immediately move the message to `dead-letter/` if the hook exits non-zero.
-- `--max-hook-retries`: Maximum consecutive failed hook attempts before moving the message to `dead-letter/` with `HOOK_MAX_RETRIES_EXCEEDED` (default `3`).
-- `--retry-backoff`: Base exponential backoff duration between failed hook retries (default `5s`, capped at `5m`).
+- `--dead-letter-on-hook-error`: Immediately quarantine the message to `dead-letter/` with code `HOOK_ERROR` if the hook exits non-zero, bypassing `--max-hook-retries` and `--retry-backoff`.
+- `--max-hook-retries`: Maximum consecutive failed hook attempts before moving the message to `dead-letter/` with `HOOK_MAX_RETRIES_EXCEEDED` (default `3`). Retry counters are persisted per message under `.state/retries/`, and context cancellation / graceful shutdown (`SIGINT`/`SIGTERM`) does not count as a failed attempt.
+- `--retry-backoff`: Base exponential backoff duration between consecutive failed hook attempts (default `5s`, capped at `5m`), ignored when `--dead-letter-on-hook-error` is enabled.
 - `--json`: Emit structured NDJSON events to `stdout`.
 
 During hook execution, `mdbus watch` automatically aligns the deduplication lock TTL with `--hook-timeout` (`max(5m, hook_timeout + 30s)`) and periodically renews the lease so slow hooks are not reclaimed prematurely.
@@ -223,6 +227,32 @@ mdbus inspect --bus .mdbus --folder inbox --folder dead-letter --json
 ```
 
 Filter by `--thread`, `--agent`, or `--status`.
+
+### Inspecting & Recovering Dead-Letter Messages
+
+When a message is quarantined in `dead-letter/`, `mdbus` moves `<file>.md` there and writes a paired `<file>.md.err` JSON sidecar containing `code`, `reason`, `original_id`, `source_file`, and `recorded_at`.
+
+Inspect quarantined messages and their `.err` sidecars using:
+
+```bash
+mdbus inspect --bus .mdbus --folder dead-letter --json
+# Or inspect the sidecar directly:
+cat .mdbus/dead-letter/<file>.md.err
+```
+
+To recover and re-send a dead-lettered message:
+
+1. **Do not** copy `<file>.md` back into `inbox/` with the same `id`—dead-lettered message IDs are recorded in `.state/dedup/.seen` (and seeded from `dead-letter/` on `watch` startup), so re-introducing the same `id` would be dropped as a duplicate (`DUPLICATE_MESSAGE_ID`).
+2. Inspect `<file>.md` and `<file>.md.err`, extract and fix the payload body (for example, saving the body without frontmatter to `recovered-body.md`), and re-submit it with a fresh generated ID via `mdbus send`:
+
+```bash
+mdbus send \
+  --bus .mdbus \
+  --from alice-agent \
+  --to bob-agent \
+  --thread thread-001 \
+  --body-file recovered-body.md
+```
 
 ## Security Guardrails
 

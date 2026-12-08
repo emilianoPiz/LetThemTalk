@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -161,12 +160,8 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 
 	// Verifica preliminare di inizializzazione prima di invocare newDedup,
 	// evitando di creare .state/dedup/ come side-effect su un bus non inizializzato.
-	if !isBusInitialized(busDir) {
-		if symErr := transport.ValidateSubdirNoSymlink(busDir, ""); errors.Is(symErr, transport.ErrSymlinkNotAllowed) {
-			fmt.Fprintf(a.stderr, "mdbus send: %v\n", symErr)
-			return 1
-		}
-		fmt.Fprintf(a.stderr, "mdbus send: %v\n", transport.ErrNotInitialized)
+	if vErr := transport.ValidateBusDir(busDir); vErr != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", vErr)
 		return 1
 	}
 

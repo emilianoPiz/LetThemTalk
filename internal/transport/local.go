@@ -70,29 +70,77 @@ func (t *LocalTransport) dedupDir() string {
 	return filepath.Join(t.stateDir(), "dedup")
 }
 
-func (t *LocalTransport) isBusMarkerPresent() bool {
-	if ValidateSubdirNoSymlink(t.cfg.RootDir, "") != nil {
-		return false
+var requiredBusSubdirs = []string{
+	DirTemp,
+	DirInternalState,
+	filepath.Join(DirInternalState, "dedup"),
+	string(FolderInbox),
+	string(FolderOutbox),
+	string(FolderProcessed),
+	string(FolderDeadLetter),
+}
+
+// ValidateBusDir checks whether rootDir is a valid initialized bus directory without creating any files or directories.
+func ValidateBusDir(rootDir string) error {
+	if strings.TrimSpace(rootDir) == "" {
+		return ErrNotInitialized
 	}
-	if ValidateSubdirNoSymlink(t.cfg.RootDir, DirInternalState) == nil {
-		if info, err := os.Lstat(filepath.Join(t.stateDir(), "bus.json")); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-			return true
+	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
+	}
+
+	rootInfo, err := os.Lstat(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotInitialized
+		}
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !rootInfo.IsDir() {
+		return ErrNotInitialized
+	}
+
+	stateErr := ValidateSubdirNoSymlink(absRoot, DirInternalState)
+	if errors.Is(stateErr, ErrSymlinkNotAllowed) {
+		return ErrSymlinkNotAllowed
+	}
+	if stateErr == nil {
+		info, err := os.Lstat(filepath.Join(absRoot, DirInternalState, "bus.json"))
+		if err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			for _, rel := range requiredBusSubdirs {
+				err := ValidateSubdirNoSymlink(absRoot, rel)
+				if err == nil || errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if errors.Is(err, ErrSymlinkNotAllowed) {
+					return ErrSymlinkNotAllowed
+				}
+				if errors.Is(err, ErrInvalidPath) {
+					return ErrNotInitialized
+				}
+				return err
+			}
+			return nil
 		}
 	}
-	markers := []string{
-		string(FolderInbox),
-		string(FolderOutbox),
-		string(FolderProcessed),
-		string(FolderDeadLetter),
-		DirInternalState,
-		filepath.Join(DirInternalState, "dedup"),
-	}
-	for _, rel := range markers {
-		if ValidateSubdirNoSymlink(t.cfg.RootDir, rel) == nil {
-			return true
+
+	for _, rel := range requiredBusSubdirs {
+		err := ValidateSubdirNoSymlink(absRoot, rel)
+		if errors.Is(err, ErrSymlinkNotAllowed) {
+			return ErrSymlinkNotAllowed
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
+			return ErrNotInitialized
+		}
+		if err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
 
 func (t *LocalTransport) ensureInitialized() error {
@@ -109,20 +157,35 @@ func (t *LocalTransport) ensureInitialized() error {
 	if !rootInfo.IsDir() {
 		return ErrNotInitialized
 	}
-	if !t.isBusMarkerPresent() {
-		return ErrNotInitialized
+
+	hasBusJSON := false
+	stateErr := ValidateSubdirNoSymlink(t.cfg.RootDir, DirInternalState)
+	if errors.Is(stateErr, ErrSymlinkNotAllowed) {
+		return ErrSymlinkNotAllowed
+	}
+	if stateErr == nil {
+		if info, err := os.Lstat(filepath.Join(t.stateDir(), "bus.json")); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			hasBusJSON = true
+		}
 	}
 
-	required := []string{
-		DirTemp,
-		DirInternalState,
-		filepath.Join(DirInternalState, "dedup"),
-		string(FolderInbox),
-		string(FolderOutbox),
-		string(FolderProcessed),
-		string(FolderDeadLetter),
+	if !hasBusJSON {
+		for _, rel := range requiredBusSubdirs {
+			err := ValidateSubdirNoSymlink(t.cfg.RootDir, rel)
+			if errors.Is(err, ErrSymlinkNotAllowed) {
+				return ErrSymlinkNotAllowed
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
+				return ErrNotInitialized
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	for _, rel := range required {
+
+	for _, rel := range requiredBusSubdirs {
 		err := ValidateSubdirNoSymlink(t.cfg.RootDir, rel)
 		if err == nil {
 			continue
@@ -281,7 +344,7 @@ func (t *LocalTransport) Poll(ctx context.Context, toAgent string) ([]InboundEnv
 		}
 		info, err := os.Lstat(fullPath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 				continue
 			}
 			return nil, err
@@ -316,16 +379,16 @@ func (t *LocalTransport) Poll(ctx context.Context, toAgent string) ([]InboundEnv
 		}
 		raw, err := readLimitedFileNoFollow(c.path, message.MaxRawMessageBytes+1)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if errors.Is(err, ErrSymlinkNotAllowed) {
 				if qErr := t.quarantineSymlink(c.path, c.name, toAgent); qErr != nil {
 					return nil, qErr
 				}
 				continue
 			}
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
-				continue
-			}
-			return nil, err
+			continue
 		}
 
 		if toAgent != "" {
