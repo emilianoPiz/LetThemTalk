@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/guardrail"
-	"github.com/emilianopizzuti/mdbus/internal/message"
-	"github.com/emilianopizzuti/mdbus/internal/transport"
+	"github.com/emilianopizzuti/letThemTalk/internal/guardrail"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/transport"
 )
 
 type HookInput struct {

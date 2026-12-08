@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/guardrail"
-	"github.com/emilianopizzuti/mdbus/internal/transport"
+	"github.com/emilianopizzuti/letThemTalk/internal/guardrail"
+	"github.com/emilianopizzuti/letThemTalk/internal/transport"
 )
 
 // Run è il punto di ingresso testabile della CLI invocato da main() e da cli_test.go.

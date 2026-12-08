@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 // PayloadSanitizer isolates untrusted Markdown message bodies from trusted metadata.

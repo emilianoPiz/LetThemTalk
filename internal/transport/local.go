@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 const (

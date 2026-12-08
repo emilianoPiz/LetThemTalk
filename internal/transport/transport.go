@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 type Folder string

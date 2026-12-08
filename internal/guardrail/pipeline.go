@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 // Pipeline orchestrates strict parsing, deduplication, loop protection, and payload sanitization.

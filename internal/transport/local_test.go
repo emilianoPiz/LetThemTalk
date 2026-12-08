@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 func sampleMessage(id, from, to, thread string) message.Message {

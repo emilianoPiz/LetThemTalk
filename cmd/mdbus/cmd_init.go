@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/transport"
+	"github.com/emilianopizzuti/letThemTalk/internal/transport"
 )
 
 // BusState viene persistito atomicamente in <busDir>/.state/bus.json da `mdbus init`.

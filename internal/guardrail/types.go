@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/emilianopizzuti/mdbus/internal/message"
+	"github.com/emilianopizzuti/letThemTalk/internal/message"
 )
 
 // Decision represents the outcome of inbound guardrail evaluation.
