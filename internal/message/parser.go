@@ -190,6 +190,9 @@ func parseFrontmatterLine(line string, msg *Message, seen map[string]struct{}) e
 }
 
 func isKnownField(key string) bool {
+	if key == "signature" {
+		return true
+	}
 	for _, f := range canonicalFields {
 		if f == key {
 			return true
@@ -287,6 +290,8 @@ func assignField(msg *Message, key, val string) error {
 			return err
 		}
 		msg.Status = s
+	case "signature":
+		msg.Signature = val
 	}
 	return nil
 }

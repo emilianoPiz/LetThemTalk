@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -59,22 +60,25 @@ func (a *App) runInit(ctx context.Context, args []string) int {
 
 	tmpDir := filepath.Join(busDir, transport.DirTemp)
 	stateDir := filepath.Join(busDir, transport.DirInternalState)
-	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
-		fmt.Fprintf(a.stderr, "mdbus init: create tmp dir: %v\n", err)
+	if err := transport.ValidateSubdirNoSymlink(busDir, transport.DirTemp); err != nil {
+		fmt.Fprintf(a.stderr, "mdbus init: validate tmp dir: %v\n", err)
 		return 1
 	}
-	if err := os.MkdirAll(stateDir, 0o750); err != nil {
-		fmt.Fprintf(a.stderr, "mdbus init: create state dir: %v\n", err)
+	if err := transport.ValidateSubdirNoSymlink(busDir, transport.DirInternalState); err != nil {
+		fmt.Fprintf(a.stderr, "mdbus init: validate state dir: %v\n", err)
 		return 1
 	}
 
 	statePath := filepath.Join(stateDir, "bus.json")
 	createdAt := time.Now().UTC()
-	if existingRaw, readErr := os.ReadFile(statePath); readErr == nil {
+	if existingRaw, readErr := transport.ReadLimitedFileNoFollow(statePath, 64<<10); readErr == nil {
 		var existing BusState
 		if json.Unmarshal(existingRaw, &existing) == nil && !existing.CreatedAt.IsZero() {
 			createdAt = existing.CreatedAt.UTC()
 		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		fmt.Fprintf(a.stderr, "mdbus init: read bus state: %v\n", readErr)
+		return 1
 	}
 
 	state := BusState{

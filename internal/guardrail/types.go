@@ -39,6 +39,8 @@ var (
 	ErrEmptyHookInput    = errors.New("guardrail: empty raw message")
 	ErrSymlinkNotAllowed = errors.New("guardrail: symlink not allowed")
 	ErrLockNotHeld       = errors.New("guardrail: dedup lock not held by current worker")
+	ErrMissingHMACKey    = errors.New("guardrail: require_signature enabled without hmac_key")
+	ErrInvalidSignature  = errors.New("guardrail: invalid or missing message signature")
 )
 
 // EffectiveLockTTL derives a safe dedup lock TTL from baseTTL and hookTimeout so
@@ -61,6 +63,8 @@ type Config struct {
 	StripControlChars     bool             // default true
 	NeutralizePromptTags  bool             // default true
 	Now                   func() time.Time // default time.Now
+	HMACKey               []byte           // optional shared key for HMAC-SHA256 authentication
+	RequireSignature      bool             // when true, reject unsigned inbound messages
 }
 
 // DefaultConfig returns the safe default configuration for all guardrails.

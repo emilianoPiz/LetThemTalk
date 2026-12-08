@@ -555,3 +555,324 @@ func TestGitCloneMissingSubdirectoriesAutoCreated(t *testing.T) {
 		}
 	})
 }
+
+func TestSymlinkedBusRootAndSubdirsRejected(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("symlinked_bus_root", func(t *testing.T) {
+		base := t.TempDir()
+		realRoot := filepath.Join(base, "real-bus")
+		if err := os.MkdirAll(realRoot, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		realTr, err := NewLocalTransport(LocalConfig{RootDir: realRoot})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := realTr.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := realTr.Send(ctx, sampleMessage("msg-root-sym", "alpha", "beta", "thr-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		symRoot := filepath.Join(base, "sym-bus")
+		if err := os.Symlink(realRoot, symRoot); err != nil {
+			t.Fatal(err)
+		}
+		symTr, err := NewLocalTransport(LocalConfig{RootDir: symRoot})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := symTr.Init(ctx); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("Init(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+		if _, err := symTr.Send(ctx, sampleMessage("msg-root-sym-2", "alpha", "beta", "thr-1")); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("Send(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+		if _, err := symTr.Poll(ctx, "beta"); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("Poll(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+		if _, err := symTr.List(ctx, ListFilter{}); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("List(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+
+		symRef := ref
+		symRef.Path = filepath.Join(symRoot, string(FolderInbox), ref.Filename)
+		if _, err := symTr.Ack(ctx, symRef); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("Ack(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+		if _, err := symTr.DeadLetter(ctx, symRef, DeadLetterRecord{Code: "X"}); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("DeadLetter(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+		if err := symTr.Drop(ctx, symRef); !errors.Is(err, ErrSymlinkNotAllowed) {
+			t.Fatalf("Drop(symlink root) err = %v, want ErrSymlinkNotAllowed", err)
+		}
+	})
+
+	subdirs := []string{
+		string(FolderInbox),
+		string(FolderOutbox),
+		string(FolderProcessed),
+		string(FolderDeadLetter),
+		DirTemp,
+		DirInternalState,
+		filepath.Join(DirInternalState, "dedup"),
+	}
+
+	for _, rel := range subdirs {
+		rel := rel
+		t.Run("symlinked_subdir_"+strings.ReplaceAll(rel, string(filepath.Separator), "_"), func(t *testing.T) {
+			// 1. Pre-Init symlink rejection.
+			preRoot := filepath.Join(t.TempDir(), "pre-init-bus")
+			targetDir := filepath.Join(t.TempDir(), "outside-dir")
+			if err := os.MkdirAll(targetDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			subPath := filepath.Join(preRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(subPath), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(targetDir, subPath); err != nil {
+				t.Fatal(err)
+			}
+			preTr, err := NewLocalTransport(LocalConfig{RootDir: preRoot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := preTr.Init(ctx); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Init with symlinked %s err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+
+			// 2. Post-Init symlink rejection across Send, Poll, List, Ack, DeadLetter, Drop, and re-Init.
+			tr, root := newTestTransport(t, false)
+			ref, err := tr.Send(ctx, sampleMessage("msg-sub-sym", "alpha", "beta", "thr-1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			victim := filepath.Join(root, rel)
+			moved := filepath.Join(t.TempDir(), "moved-subdir")
+			if err := os.Rename(victim, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, victim); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tr.Init(ctx); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Init(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if _, err := tr.Send(ctx, sampleMessage("msg-sub-sym-2", "alpha", "beta", "thr-1")); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Send(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if _, err := tr.Poll(ctx, "beta"); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Poll(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if _, err := tr.List(ctx, ListFilter{}); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("List(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if _, err := tr.Ack(ctx, ref); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Ack(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if _, err := tr.DeadLetter(ctx, ref, DeadLetterRecord{Code: "X"}); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("DeadLetter(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+			if err := tr.Drop(ctx, ref); !errors.Is(err, ErrSymlinkNotAllowed) {
+				t.Fatalf("Drop(%s symlink) err = %v, want ErrSymlinkNotAllowed", rel, err)
+			}
+		})
+	}
+}
+
+func TestSymlinkedAncestorAboveRootDirSucceeds(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	realParent := filepath.Join(base, "real-parent")
+	if err := os.MkdirAll(realParent, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	symlinkParent := filepath.Join(base, "link-parent")
+	if err := os.Symlink(realParent, symlinkParent); err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(symlinkParent, "bus")
+	tr, err := NewLocalTransport(LocalConfig{RootDir: root})
+	if err != nil {
+		t.Fatalf("NewLocalTransport failed: %v", err)
+	}
+	if err := tr.Init(ctx); err != nil {
+		t.Fatalf("Init under symlinked ancestor failed: %v", err)
+	}
+
+	ref1, err := tr.Send(ctx, sampleMessage("msg-anc-1", "alpha", "beta", "thr-1"))
+	if err != nil {
+		t.Fatalf("Send 1 under symlinked ancestor failed: %v", err)
+	}
+	ref2, err := tr.Send(ctx, sampleMessage("msg-anc-2", "alpha", "beta", "thr-1"))
+	if err != nil {
+		t.Fatalf("Send 2 under symlinked ancestor failed: %v", err)
+	}
+
+	envs, err := tr.Poll(ctx, "beta")
+	if err != nil || len(envs) != 2 {
+		t.Fatalf("Poll under symlinked ancestor failed: len=%d err=%v", len(envs), err)
+	}
+	items, err := tr.List(ctx, ListFilter{})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("List under symlinked ancestor failed: len=%d err=%v", len(items), err)
+	}
+	if _, err := tr.Ack(ctx, ref1); err != nil {
+		t.Fatalf("Ack under symlinked ancestor failed: %v", err)
+	}
+	if _, err := tr.DeadLetter(ctx, ref2, DeadLetterRecord{Code: "TEST", Reason: "ancestor check", Agent: "beta"}); err != nil {
+		t.Fatalf("DeadLetter under symlinked ancestor failed: %v", err)
+	}
+}
+
+func TestDeadLetterRollbackAndSidecarConsistency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("link_failure_restores_inbox_and_cleans_tmp", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0o555 does not block root")
+		}
+		tr, root := newTestTransport(t, false)
+		msg := sampleMessage("msg-dl-link-fail", "alpha", "beta", "thr-1")
+		ref, err := tr.Send(ctx, msg)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		origBytes, err := os.ReadFile(ref.Path)
+		if err != nil {
+			t.Fatalf("ReadFile inbox failed: %v", err)
+		}
+
+		deadDir := filepath.Join(root, string(FolderDeadLetter))
+		if err := os.Chmod(deadDir, 0o555); err != nil {
+			t.Fatalf("Chmod dead-letter failed: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(deadDir, 0o750) })
+
+		if _, err := tr.DeadLetter(ctx, ref, DeadLetterRecord{Code: "FAIL", Reason: "link fail", Agent: "beta"}); err == nil {
+			t.Fatalf("expected DeadLetter to fail when dead-letter/ is read-only")
+		}
+
+		// Restore permissions for inspection.
+		if err := os.Chmod(deadDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		// Message must be restored to inbox/ with original contents.
+		restoredBytes, err := os.ReadFile(ref.Path)
+		if err != nil {
+			t.Fatalf("expected message restored to inbox/, ReadFile err=%v", err)
+		}
+		if string(restoredBytes) != string(origBytes) {
+			t.Fatalf("restored inbox content mismatch")
+		}
+
+		// Nothing should remain stranded in .tmp/ or dead-letter/.
+		tmpEntries, err := os.ReadDir(filepath.Join(root, DirTemp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tmpEntries) != 0 {
+			t.Fatalf("expected .tmp/ empty after rollback, got %d entries", len(tmpEntries))
+		}
+		deadEntries, err := os.ReadDir(deadDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(deadEntries) != 0 {
+			t.Fatalf("expected dead-letter/ empty after rollback, got %d entries", len(deadEntries))
+		}
+	})
+
+	t.Run("sidecar_failure_rolls_back_link_and_restores_inbox", func(t *testing.T) {
+		tr, root := newTestTransport(t, false)
+		msg := sampleMessage("msg-dl-sidecar-fail", "alpha", "beta", "thr-1")
+		ref, err := tr.Send(ctx, msg)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		origBytes, err := os.ReadFile(ref.Path)
+		if err != nil {
+			t.Fatalf("ReadFile inbox failed: %v", err)
+		}
+
+		// Pre-create a directory at dead-letter/msg-dl-sidecar-fail.md.err so WriteFileAtomic
+		// fails when renaming the sidecar after os.Link into dead-letter/ has succeeded.
+		deadDir := filepath.Join(root, string(FolderDeadLetter))
+		blockingErrDir := filepath.Join(deadDir, ref.Filename+".err")
+		if err := os.Mkdir(blockingErrDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := tr.DeadLetter(ctx, ref, DeadLetterRecord{Code: "FAIL", Reason: "sidecar fail", Agent: "beta"}); err == nil {
+			t.Fatalf("expected DeadLetter to fail when .err sidecar target is a directory")
+		}
+
+		// Message must be restored to inbox/.
+		restoredBytes, err := os.ReadFile(ref.Path)
+		if err != nil {
+			t.Fatalf("expected message restored to inbox/, ReadFile err=%v", err)
+		}
+		if string(restoredBytes) != string(origBytes) {
+			t.Fatalf("restored inbox content mismatch")
+		}
+
+		// Linked dead-letter .md must have been rolled back (removed).
+		if _, err := os.Lstat(filepath.Join(deadDir, ref.Filename)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected dead-letter .md rolled back, Lstat err=%v", err)
+		}
+
+		// Nothing stranded in .tmp/.
+		tmpEntries, err := os.ReadDir(filepath.Join(root, DirTemp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tmpEntries) != 0 {
+			t.Fatalf("expected .tmp/ empty after sidecar rollback, got %d entries", len(tmpEntries))
+		}
+	})
+
+	t.Run("sidecar_consistency_on_success", func(t *testing.T) {
+		tr, root := newTestTransport(t, false)
+		ref, err := tr.Send(ctx, sampleMessage("msg-dl-ok", "alpha", "beta", "thr-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlRef, err := tr.DeadLetter(ctx, ref, DeadLetterRecord{
+			Code:       "POLICY",
+			Reason:     "policy violation",
+			Agent:      "beta",
+			OriginalID: "msg-dl-ok",
+		})
+		if err != nil {
+			t.Fatalf("DeadLetter failed: %v", err)
+		}
+
+		// Source removed from inbox/, .tmp/ clean, both .md and .err present in dead-letter/.
+		if _, err := os.Lstat(ref.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected inbox source removed, err=%v", err)
+		}
+		tmpEntries, err := os.ReadDir(filepath.Join(root, DirTemp))
+		if err != nil || len(tmpEntries) != 0 {
+			t.Fatalf("expected .tmp/ empty, len=%d err=%v", len(tmpEntries), err)
+		}
+		items, err := tr.List(ctx, ListFilter{Folders: []Folder{FolderDeadLetter}})
+		if err != nil || len(items) != 1 {
+			t.Fatalf("List dead-letter failed: len=%d err=%v", len(items), err)
+		}
+		if items[0].DeadLetter == nil || items[0].DeadLetter.Code != "POLICY" || items[0].DeadLetter.SourceFile != ref.Filename || items[0].DeadLetter.RecordedAt.IsZero() {
+			t.Fatalf("unexpected DeadLetter sidecar metadata: %+v", items[0].DeadLetter)
+		}
+		if items[0].Ref.Path != dlRef.Path {
+			t.Fatalf("path mismatch: %s vs %s", items[0].Ref.Path, dlRef.Path)
+		}
+	})
+}

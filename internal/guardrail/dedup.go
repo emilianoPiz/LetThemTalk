@@ -2,7 +2,9 @@ package guardrail
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,32 +52,84 @@ type LeaseRenewer interface {
 type lockMetadata struct {
 	PID        int       `json:"pid"`
 	MessageID  string    `json:"message_id"`
+	OwnerToken string    `json:"owner_token,omitempty"`
 	AcquiredAt time.Time `json:"acquired_at"`
 }
 
+type lockSnapshot struct {
+	meta       lockMetadata
+	hasMeta    bool
+	acquiredAt time.Time
+	info       os.FileInfo
+}
+
 // FileDedupStore implements DedupStore on the local filesystem without TOCTOU windows by combining:
-// 1) sync.Mutex + inFlight map for intra-process mutual exclusion;
+// 1) sync.Mutex + inFlight map (id -> ownerToken) for intra-process mutual exclusion;
 // 2) atomic lock file (<dedupDir>/<sha256(id)>.lock) written to a temp file (Sync + Close) then os.Link + os.Remove;
 // 3) post-lock re-check of <hash>.seen against Claim vs Commit races;
 // 4) serialized stale-lock recovery via <hash>.reclaim using os.Link + LockTTL check;
-// 5) persistent marker (<dedupDir>/<sha256(id)>.seen) written via temp file + atomic os.Rename.
+// 5) persistent marker (<dedupDir>/<sha256(id)>.seen) written via temp file + atomic os.Rename + syncDir.
+//
+// Multi-machine clock-skew note: lease expiration relies on reasonably synchronized wall clocks
+// across hosts (skew << HookLockTTLMargin). Even if severe clock skew triggers early reclamation,
+// per-claim OwnerToken ownership checks plus fail-closed Renew serialization guarantee mutual
+// exclusion against split-brain Ack/Commit from the superseded worker.
 type FileDedupStore struct {
 	dir      string
 	lockTTL  time.Duration
 	now      func() time.Time
 	mu       sync.Mutex
-	inFlight map[string]struct{}
+	inFlight map[string]string
 }
 
-// NewFileDedupStore initializes dedupDir (e.g. "<busRoot>/.state/dedup/") with os.MkdirAll.
+// NewFileDedupStore initializes dedupDir (e.g. "<busRoot>/.state/dedup/") safely without following symlinks.
 // If lockTTL <= 0, it defaults to 5 * time.Minute. If now == nil, it defaults to time.Now.
 func NewFileDedupStore(dedupDir string, lockTTL time.Duration, now func() time.Time) (*FileDedupStore, error) {
 	if strings.TrimSpace(dedupDir) == "" {
 		return nil, errors.New("guardrail: dedup directory must not be empty")
 	}
-	if err := os.MkdirAll(dedupDir, dedupDirPerm); err != nil {
+	cleanDir := filepath.Clean(dedupDir)
+
+	if info, err := os.Lstat(cleanDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, ErrSymlinkNotAllowed
+		}
+		if !info.IsDir() {
+			return nil, errors.New("guardrail: dedup path is not a directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("guardrail: stat dedup directory: %w", err)
+	}
+
+	parentDir := filepath.Dir(cleanDir)
+	if filepath.Base(parentDir) == ".state" {
+		if stateInfo, err := os.Lstat(parentDir); err == nil {
+			if stateInfo.Mode()&os.ModeSymlink != 0 {
+				return nil, ErrSymlinkNotAllowed
+			}
+			if !stateInfo.IsDir() {
+				return nil, errors.New("guardrail: .state path is not a directory")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("guardrail: stat state directory: %w", err)
+		}
+	}
+
+	if err := os.MkdirAll(cleanDir, dedupDirPerm); err != nil {
 		return nil, fmt.Errorf("guardrail: create dedup directory: %w", err)
 	}
+
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("guardrail: stat dedup directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrSymlinkNotAllowed
+	}
+	if !info.IsDir() {
+		return nil, errors.New("guardrail: dedup path is not a directory")
+	}
+
 	if lockTTL <= 0 {
 		lockTTL = defaultLockTTL
 	}
@@ -83,11 +137,19 @@ func NewFileDedupStore(dedupDir string, lockTTL time.Duration, now func() time.T
 		now = time.Now
 	}
 	return &FileDedupStore{
-		dir:      dedupDir,
+		dir:      cleanDir,
 		lockTTL:  lockTTL,
 		now:      now,
-		inFlight: make(map[string]struct{}),
+		inFlight: make(map[string]string),
 	}, nil
+}
+
+func generateOwnerToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("guardrail: generate owner token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
 }
 
 func hashMessageID(id string) string {
@@ -113,6 +175,23 @@ func (s *FileDedupStore) releaseInFlight(id string) {
 	s.mu.Unlock()
 }
 
+func checkSeenMarker(seenPath string) (bool, error) {
+	info, err := os.Lstat(seenPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, ErrSymlinkNotAllowed
+	}
+	if !info.Mode().IsRegular() {
+		return false, errors.New("guardrail: non-regular seen marker")
+	}
+	return true, nil
+}
+
 // Claim attempts to acquire an exclusive processing claim for id.
 func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, error) {
 	if err := ctx.Err(); err != nil {
@@ -127,20 +206,25 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 		s.mu.Unlock()
 		return ClaimInFlight, nil
 	}
-	s.inFlight[id] = struct{}{}
+	token, tokErr := generateOwnerToken()
+	if tokErr != nil {
+		s.mu.Unlock()
+		return "", tokErr
+	}
+	s.inFlight[id] = token
 	s.mu.Unlock()
 
 	seenPath := s.seenPath(id)
-	if _, err := os.Stat(seenPath); err == nil {
-		s.releaseInFlight(id)
-		return ClaimAlreadySeen, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if seen, err := checkSeenMarker(seenPath); err != nil {
 		s.releaseInFlight(id)
 		return "", fmt.Errorf("guardrail: stat seen marker: %w", err)
+	} else if seen {
+		s.releaseInFlight(id)
+		return ClaimAlreadySeen, nil
 	}
 
 	lockPath := s.lockPath(id)
-	err := s.tryLinkLock(id, lockPath)
+	err := s.tryLinkLockWithToken(id, lockPath, token)
 	if err == nil {
 		return s.verifyPostLock(id, lockPath, seenPath)
 	}
@@ -150,10 +234,13 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 	}
 
 	// Lock already exists: check whether it is active or stale.
-	lockTime, readErr := s.readLockTime(lockPath)
+	snap, readErr := s.readLockSnapshot(lockPath)
 	if errors.Is(readErr, os.ErrNotExist) {
 		// Lock vanished concurrently (likely committed or released).
-		if _, statErr := os.Stat(seenPath); statErr == nil {
+		if seen, statErr := checkSeenMarker(seenPath); statErr != nil {
+			s.releaseInFlight(id)
+			return "", fmt.Errorf("guardrail: stat seen marker: %w", statErr)
+		} else if seen {
 			s.releaseInFlight(id)
 			return ClaimAlreadySeen, nil
 		}
@@ -165,14 +252,14 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 		return "", readErr
 	}
 
-	if s.now().Sub(lockTime) <= s.lockTTL {
+	if s.now().Sub(snap.acquiredAt) <= s.lockTTL {
 		s.releaseInFlight(id)
 		return ClaimInFlight, nil
 	}
 
 	// Stale lock recovery serialized via <hash>.reclaim.
 	reclaimPath := s.reclaimPath(id)
-	acquiredReclaim, reclaimErr := s.acquireReclaim(id, reclaimPath)
+	reclaimToken, acquiredReclaim, reclaimErr := s.acquireReclaim(id, reclaimPath)
 	if reclaimErr != nil {
 		s.releaseInFlight(id)
 		return "", reclaimErr
@@ -183,13 +270,16 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 		return ClaimInFlight, nil
 	}
 	defer func() {
-		_ = os.Remove(reclaimPath)
+		_ = removeFileByToken(reclaimPath, id, reclaimToken)
 	}()
 
 	// Re-check .lock after winning .reclaim in case another worker refreshed it.
-	lockTime2, readErr2 := s.readLockTime(lockPath)
+	staleSnap, readErr2 := s.readLockSnapshot(lockPath)
 	if errors.Is(readErr2, os.ErrNotExist) {
-		if _, statErr := os.Stat(seenPath); statErr == nil {
+		if seen, statErr := checkSeenMarker(seenPath); statErr != nil {
+			s.releaseInFlight(id)
+			return "", fmt.Errorf("guardrail: stat seen marker: %w", statErr)
+		} else if seen {
 			s.releaseInFlight(id)
 			return ClaimAlreadySeen, nil
 		}
@@ -200,17 +290,17 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 		s.releaseInFlight(id)
 		return "", readErr2
 	}
-	if s.now().Sub(lockTime2) <= s.lockTTL {
+	if s.now().Sub(staleSnap.acquiredAt) <= s.lockTTL {
 		s.releaseInFlight(id)
 		return ClaimInFlight, nil
 	}
 
-	if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := removeIfSnapshotMatches(lockPath, staleSnap); rmErr != nil {
 		s.releaseInFlight(id)
 		return "", fmt.Errorf("guardrail: remove stale lock: %w", rmErr)
 	}
 
-	if linkErr := s.tryLinkLock(id, lockPath); linkErr != nil {
+	if linkErr := s.tryLinkLockWithToken(id, lockPath, token); linkErr != nil {
 		if errors.Is(linkErr, os.ErrExist) {
 			s.releaseInFlight(id)
 			return ClaimInFlight, nil
@@ -223,22 +313,40 @@ func (s *FileDedupStore) Claim(ctx context.Context, id string) (ClaimStatus, err
 }
 
 func (s *FileDedupStore) verifyPostLock(id, lockPath, seenPath string) (ClaimStatus, error) {
-	if _, err := os.Stat(seenPath); err == nil {
-		_ = os.Remove(lockPath)
-		s.releaseInFlight(id)
-		return ClaimAlreadySeen, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		_ = os.Remove(lockPath)
+	seen, err := checkSeenMarker(seenPath)
+	if err != nil {
+		_ = s.removeOwnedLock(id, lockPath)
 		s.releaseInFlight(id)
 		return "", fmt.Errorf("guardrail: post-lock stat seen marker: %w", err)
+	}
+	if seen {
+		_ = s.removeOwnedLock(id, lockPath)
+		s.releaseInFlight(id)
+		return ClaimAlreadySeen, nil
 	}
 	return ClaimAcquired, nil
 }
 
 func (s *FileDedupStore) tryLinkLock(id, lockPath string) error {
+	token, err := generateOwnerToken()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.inFlight[id] = token
+	s.mu.Unlock()
+	if err := s.tryLinkLockWithToken(id, lockPath, token); err != nil {
+		s.releaseInFlight(id)
+		return err
+	}
+	return nil
+}
+
+func (s *FileDedupStore) tryLinkLockWithToken(id, lockPath, token string) error {
 	meta := lockMetadata{
 		PID:        os.Getpid(),
 		MessageID:  id,
+		OwnerToken: token,
 		AcquiredAt: s.now().UTC(),
 	}
 	data, err := json.Marshal(meta)
@@ -248,76 +356,163 @@ func (s *FileDedupStore) tryLinkLock(id, lockPath string) error {
 	return s.linkTempFile(".lock-*.tmp", lockPath, data)
 }
 
-func (s *FileDedupStore) acquireReclaim(id, reclaimPath string) (bool, error) {
+func (s *FileDedupStore) acquireReclaim(id, reclaimPath string) (string, bool, error) {
+	reclaimToken, err := generateOwnerToken()
+	if err != nil {
+		return "", false, err
+	}
 	meta := lockMetadata{
 		PID:        os.Getpid(),
 		MessageID:  id,
+		OwnerToken: reclaimToken,
 		AcquiredAt: s.now().UTC(),
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
-		return false, fmt.Errorf("guardrail: marshal reclaim metadata: %w", err)
+		return "", false, fmt.Errorf("guardrail: marshal reclaim metadata: %w", err)
 	}
 
 	err = s.linkTempFile(".reclaim-*.tmp", reclaimPath, data)
 	if err == nil {
-		return true, nil
+		return reclaimToken, true, nil
 	}
 	if !errors.Is(err, os.ErrExist) {
-		return false, err
+		return "", false, err
 	}
 
 	// Check if existing .reclaim is orphaned and expired beyond LockTTL.
-	reclaimTime, readErr := s.readLockTime(reclaimPath)
+	snap, readErr := s.readLockSnapshot(reclaimPath)
 	if errors.Is(readErr, os.ErrNotExist) {
 		// Gone, try once more.
 		err2 := s.linkTempFile(".reclaim-*.tmp", reclaimPath, data)
 		if err2 == nil {
-			return true, nil
+			return reclaimToken, true, nil
 		}
 		if errors.Is(err2, os.ErrExist) {
-			return false, nil
+			return "", false, nil
 		}
-		return false, err2
+		return "", false, err2
 	}
 	if readErr != nil {
-		return false, readErr
+		return "", false, readErr
 	}
 
-	if s.now().Sub(reclaimTime) <= s.lockTTL {
-		return false, nil
+	if s.now().Sub(snap.acquiredAt) <= s.lockTTL {
+		return "", false, nil
 	}
 
-	// Orphaned .reclaim expired: remove and attempt to acquire once.
-	if rmErr := os.Remove(reclaimPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		return false, fmt.Errorf("guardrail: remove expired reclaim: %w", rmErr)
+	// Orphaned .reclaim expired: remove only if identity still matches snapshot, then retry once.
+	if rmErr := removeIfSnapshotMatches(reclaimPath, snap); rmErr != nil {
+		return "", false, fmt.Errorf("guardrail: remove expired reclaim: %w", rmErr)
 	}
 	err2 := s.linkTempFile(".reclaim-*.tmp", reclaimPath, data)
 	if err2 == nil {
-		return true, nil
+		return reclaimToken, true, nil
 	}
 	if errors.Is(err2, os.ErrExist) {
-		return false, nil
+		return "", false, nil
 	}
-	return false, err2
+	return "", false, err2
 }
 
-func (s *FileDedupStore) readLockTime(path string) (time.Time, error) {
-	data, err := readLimitedFileNoFollow(path, 64<<10)
-	if err != nil {
-		return time.Time{}, err
-	}
-	var meta lockMetadata
-	if len(data) > 0 {
-		if jsonErr := json.Unmarshal(data, &meta); jsonErr == nil && !meta.AcquiredAt.IsZero() {
-			return meta.AcquiredAt, nil
-		}
-	}
+func (s *FileDedupStore) readLockSnapshot(path string) (lockSnapshot, error) {
 	info, statErr := os.Lstat(path)
 	if statErr != nil {
-		return time.Time{}, statErr
+		return lockSnapshot{}, statErr
 	}
-	return info.ModTime(), nil
+	if info.Mode()&os.ModeSymlink != 0 {
+		return lockSnapshot{}, ErrSymlinkNotAllowed
+	}
+	data, err := readLimitedFileNoFollow(path, 64<<10)
+	if err != nil {
+		return lockSnapshot{}, err
+	}
+	snap := lockSnapshot{
+		info:       info,
+		acquiredAt: info.ModTime(),
+	}
+	if len(data) > 0 {
+		var meta lockMetadata
+		if jsonErr := json.Unmarshal(data, &meta); jsonErr == nil {
+			snap.meta = meta
+			snap.hasMeta = true
+			if !meta.AcquiredAt.IsZero() {
+				snap.acquiredAt = meta.AcquiredAt
+			}
+		}
+	}
+	return snap, nil
+}
+
+func removeIfSnapshotMatches(path string, snap lockSnapshot) error {
+	curInfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+
+	if snap.hasMeta && snap.meta.OwnerToken != "" {
+		data, readErr := readLimitedFileNoFollow(path, 64<<10)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil
+			}
+			return readErr
+		}
+		var curMeta lockMetadata
+		if json.Unmarshal(data, &curMeta) != nil {
+			return nil
+		}
+		if curMeta.OwnerToken == "" || subtle.ConstantTimeCompare([]byte(curMeta.OwnerToken), []byte(snap.meta.OwnerToken)) != 1 {
+			return nil
+		}
+	} else if !os.SameFile(snap.info, curInfo) {
+		return nil
+	}
+
+	if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+	return nil
+}
+
+func removeFileByToken(path, id, token string) error {
+	if token == "" {
+		return nil
+	}
+	data, err := readLimitedFileNoFollow(path, 64<<10)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var meta lockMetadata
+	if json.Unmarshal(data, &meta) != nil {
+		return nil
+	}
+	if meta.MessageID != id || meta.OwnerToken == "" || subtle.ConstantTimeCompare([]byte(meta.OwnerToken), []byte(token)) != 1 {
+		return nil
+	}
+	if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+	return nil
+}
+
+func (s *FileDedupStore) removeOwnedLock(id, lockPath string) error {
+	s.mu.Lock()
+	token := s.inFlight[id]
+	s.mu.Unlock()
+	if token == "" {
+		return nil
+	}
+	return removeFileByToken(lockPath, id, token)
 }
 
 func (s *FileDedupStore) linkTempFile(pattern, targetPath string, data []byte) error {
@@ -360,6 +555,15 @@ func (s *FileDedupStore) writeSyncedTemp(pattern string, data []byte) (string, e
 	return tmpPath, nil
 }
 
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
 func (s *FileDedupStore) writeSeenAtomic(rec DedupRecord) error {
 	if rec.RecordedAt.IsZero() {
 		rec.RecordedAt = s.now().UTC()
@@ -377,10 +581,11 @@ func (s *FileDedupStore) writeSeenAtomic(rec DedupRecord) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("guardrail: rename seen marker: %w", renameErr)
 	}
+	syncDir(s.dir)
 	return nil
 }
 
-// Commit persists the .seen marker atomically, removes .lock, and clears the in-flight entry.
+// Commit persists the .seen marker atomically, removes the owned .lock, and clears the in-flight entry.
 func (s *FileDedupStore) Commit(ctx context.Context, rec DedupRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -393,7 +598,7 @@ func (s *FileDedupStore) Commit(ctx context.Context, rec DedupRecord) error {
 		return err
 	}
 
-	if rmErr := os.Remove(s.lockPath(rec.MessageID)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := s.removeOwnedLock(rec.MessageID, s.lockPath(rec.MessageID)); rmErr != nil {
 		s.releaseInFlight(rec.MessageID)
 		return fmt.Errorf("guardrail: remove lock on commit: %w", rmErr)
 	}
@@ -406,8 +611,10 @@ func (s *FileDedupStore) LockTTL() time.Duration {
 	return s.lockTTL
 }
 
-// Renew refreshes the timestamp on an active .lock file held by the current process
+// Renew refreshes the timestamp on an active .lock file held by the current worker
 // so stale-lock recovery will not reclaim it while a slow hook is still executing.
+// Renew serializes against stale-lock recovery via .reclaim and fails closed with
+// ErrLockNotHeld if ownership cannot be verified.
 func (s *FileDedupStore) Renew(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -417,13 +624,39 @@ func (s *FileDedupStore) Renew(ctx context.Context, id string) error {
 	}
 
 	s.mu.Lock()
-	_, active := s.inFlight[id]
+	token, active := s.inFlight[id]
 	s.mu.Unlock()
-	if !active {
+	if !active || token == "" {
 		return ErrLockNotHeld
 	}
 
+	reclaimPath := s.reclaimPath(id)
+	reclaimToken, acquired, reclaimErr := s.acquireReclaim(id, reclaimPath)
+	if reclaimErr != nil {
+		return reclaimErr
+	}
+	if !acquired {
+		return ErrLockNotHeld
+	}
+	defer func() {
+		_ = removeFileByToken(reclaimPath, id, reclaimToken)
+	}()
+
 	lockPath := s.lockPath(id)
+	lockInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrLockNotHeld
+		}
+		return fmt.Errorf("guardrail: stat lock on renew: %w", err)
+	}
+	if lockInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !lockInfo.Mode().IsRegular() {
+		return ErrLockNotHeld
+	}
+
 	data, err := readLimitedFileNoFollow(lockPath, 64<<10)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -433,15 +666,27 @@ func (s *FileDedupStore) Renew(ctx context.Context, id string) error {
 	}
 
 	var existing lockMetadata
-	if len(data) > 0 && json.Unmarshal(data, &existing) == nil {
-		if existing.PID != 0 && existing.PID != os.Getpid() {
-			return ErrLockNotHeld
-		}
+	if err := json.Unmarshal(data, &existing); err != nil {
+		return ErrLockNotHeld
+	}
+	if existing.MessageID != id ||
+		existing.PID != os.Getpid() ||
+		existing.OwnerToken == "" ||
+		subtle.ConstantTimeCompare([]byte(existing.OwnerToken), []byte(token)) != 1 {
+		return ErrLockNotHeld
+	}
+
+	s.mu.Lock()
+	curToken, stillActive := s.inFlight[id]
+	s.mu.Unlock()
+	if !stillActive || curToken != token {
+		return ErrLockNotHeld
 	}
 
 	refreshed := lockMetadata{
 		PID:        os.Getpid(),
 		MessageID:  id,
+		OwnerToken: token,
 		AcquiredAt: s.now().UTC(),
 	}
 	payload, err := json.Marshal(refreshed)
@@ -452,22 +697,32 @@ func (s *FileDedupStore) Renew(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+
+	curInfo, statErr := os.Lstat(lockPath)
+	s.mu.Lock()
+	curToken, stillActive = s.inFlight[id]
+	s.mu.Unlock()
+	if statErr != nil || !stillActive || curToken != token || !os.SameFile(lockInfo, curInfo) {
+		_ = os.Remove(tmpPath)
+		return ErrLockNotHeld
+	}
+
 	if renameErr := os.Rename(tmpPath, lockPath); renameErr != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("guardrail: renew lock: %w", renameErr)
 	}
 
 	s.mu.Lock()
-	_, stillActive := s.inFlight[id]
+	curToken, stillActive = s.inFlight[id]
 	s.mu.Unlock()
-	if !stillActive {
-		_ = os.Remove(lockPath)
+	if !stillActive || curToken != token {
+		_ = removeFileByToken(lockPath, id, token)
 		return ErrLockNotHeld
 	}
 	return nil
 }
 
-// Release removes the .lock file and clears the in-flight entry so the message can be retried.
+// Release removes the owned .lock file and clears the in-flight entry so the message can be retried.
 func (s *FileDedupStore) Release(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -476,7 +731,7 @@ func (s *FileDedupStore) Release(ctx context.Context, id string) error {
 		return errors.New("guardrail: empty message id in release")
 	}
 
-	if rmErr := os.Remove(s.lockPath(id)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := s.removeOwnedLock(id, s.lockPath(id)); rmErr != nil {
 		s.releaseInFlight(id)
 		return fmt.Errorf("guardrail: remove lock on release: %w", rmErr)
 	}
@@ -493,14 +748,11 @@ func (s *FileDedupStore) Has(ctx context.Context, id string) (bool, error) {
 		return false, errors.New("guardrail: empty message id in has")
 	}
 
-	_, err := os.Stat(s.seenPath(id))
-	if err == nil {
-		return true, nil
+	seen, err := checkSeenMarker(s.seenPath(id))
+	if err != nil {
+		return false, fmt.Errorf("guardrail: stat seen marker: %w", err)
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, fmt.Errorf("guardrail: stat seen marker: %w", err)
+	return seen, nil
 }
 
 // Seed scans .md files in dirs and atomically creates missing .seen markers for valid messages.
@@ -514,7 +766,7 @@ func (s *FileDedupStore) Seed(ctx context.Context, dirs ...string) (int, error) 
 		if strings.TrimSpace(dir) == "" {
 			continue
 		}
-		entries, err := os.ReadDir(dir)
+		entries, err := readDirNoFollow(dir)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -563,11 +815,24 @@ func (s *FileDedupStore) Seed(ctx context.Context, dirs ...string) (int, error) 
 				continue
 			}
 
-			seenPath := s.seenPath(msg.ID)
-			if _, statErr := os.Stat(seenPath); statErr == nil {
+			if errBytes, err := readLimitedFileNoFollow(fullPath+".err", 64<<10); err == nil {
+				var sidecar struct {
+					Code string `json:"code"`
+				}
+				if json.Unmarshal(errBytes, &sidecar) == nil && sidecar.Code == "INVALID_SIGNATURE" {
+					continue
+				}
+			} else if errors.Is(err, ErrSymlinkNotAllowed) {
 				continue
-			} else if !errors.Is(statErr, os.ErrNotExist) {
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return seeded, fmt.Errorf("guardrail: read seed sidecar %s.err: %w", name, err)
+			}
+
+			seenPath := s.seenPath(msg.ID)
+			if seen, statErr := checkSeenMarker(seenPath); statErr != nil {
 				return seeded, fmt.Errorf("guardrail: stat seen marker during seed: %w", statErr)
+			} else if seen {
+				continue
 			}
 
 			outcome := defaultOutcome

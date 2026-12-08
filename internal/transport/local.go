@@ -71,19 +71,24 @@ func (t *LocalTransport) dedupDir() string {
 }
 
 func (t *LocalTransport) isBusMarkerPresent() bool {
-	if info, err := os.Lstat(filepath.Join(t.stateDir(), "bus.json")); err == nil && info.Mode().IsRegular() {
-		return true
+	if ValidateSubdirNoSymlink(t.cfg.RootDir, "") != nil {
+		return false
+	}
+	if ValidateSubdirNoSymlink(t.cfg.RootDir, DirInternalState) == nil {
+		if info, err := os.Lstat(filepath.Join(t.stateDir(), "bus.json")); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			return true
+		}
 	}
 	markers := []string{
-		t.folderDir(FolderInbox),
-		t.folderDir(FolderOutbox),
-		t.folderDir(FolderProcessed),
-		t.folderDir(FolderDeadLetter),
-		t.stateDir(),
-		t.dedupDir(),
+		string(FolderInbox),
+		string(FolderOutbox),
+		string(FolderProcessed),
+		string(FolderDeadLetter),
+		DirInternalState,
+		filepath.Join(DirInternalState, "dedup"),
 	}
-	for _, dir := range markers {
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+	for _, rel := range markers {
+		if ValidateSubdirNoSymlink(t.cfg.RootDir, rel) == nil {
 			return true
 		}
 	}
@@ -91,8 +96,17 @@ func (t *LocalTransport) isBusMarkerPresent() bool {
 }
 
 func (t *LocalTransport) ensureInitialized() error {
-	rootInfo, err := os.Stat(t.cfg.RootDir)
-	if err != nil || !rootInfo.IsDir() {
+	rootInfo, err := os.Lstat(t.cfg.RootDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotInitialized
+		}
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !rootInfo.IsDir() {
 		return ErrNotInitialized
 	}
 	if !t.isBusMarkerPresent() {
@@ -100,29 +114,32 @@ func (t *LocalTransport) ensureInitialized() error {
 	}
 
 	required := []string{
-		t.tmpDir(),
-		t.stateDir(),
-		t.dedupDir(),
-		t.folderDir(FolderInbox),
-		t.folderDir(FolderOutbox),
-		t.folderDir(FolderProcessed),
-		t.folderDir(FolderDeadLetter),
+		DirTemp,
+		DirInternalState,
+		filepath.Join(DirInternalState, "dedup"),
+		string(FolderInbox),
+		string(FolderOutbox),
+		string(FolderProcessed),
+		string(FolderDeadLetter),
 	}
-	for _, dir := range required {
-		info, err := os.Lstat(dir)
+	for _, rel := range required {
+		err := ValidateSubdirNoSymlink(t.cfg.RootDir, rel)
 		if err == nil {
-			if !info.IsDir() {
-				return ErrNotInitialized
-			}
 			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, ErrInvalidPath) {
+				return ErrNotInitialized
+			}
 			return err
 		}
 		t.mu.Lock()
-		mkErr := os.MkdirAll(dir, t.cfg.DirPerm)
+		mkErr := ensureSafeSubdir(t.cfg.RootDir, rel, t.cfg.DirPerm)
 		t.mu.Unlock()
 		if mkErr != nil {
+			if errors.Is(mkErr, ErrInvalidPath) {
+				return ErrNotInitialized
+			}
 			return mkErr
 		}
 	}
@@ -138,18 +155,21 @@ func (t *LocalTransport) Init(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	dirs := []string{
-		t.cfg.RootDir,
-		t.tmpDir(),
-		t.stateDir(),
-		t.dedupDir(),
-		t.folderDir(FolderOutbox),
-		t.folderDir(FolderInbox),
-		t.folderDir(FolderProcessed),
-		t.folderDir(FolderDeadLetter),
+	if err := ensureSafeSubdir(t.cfg.RootDir, "", t.cfg.DirPerm); err != nil {
+		return err
 	}
-	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, t.cfg.DirPerm); err != nil {
+
+	subdirs := []string{
+		DirTemp,
+		DirInternalState,
+		filepath.Join(DirInternalState, "dedup"),
+		string(FolderOutbox),
+		string(FolderInbox),
+		string(FolderProcessed),
+		string(FolderDeadLetter),
+	}
+	for _, rel := range subdirs {
+		if err := ensureSafeSubdir(t.cfg.RootDir, rel, t.cfg.DirPerm); err != nil {
 			return err
 		}
 	}
@@ -208,7 +228,9 @@ func (t *LocalTransport) Send(ctx context.Context, msg message.Message) (Envelop
 		}
 		return EnvelopeRef{}, err
 	}
-	_ = os.Remove(outboxPath)
+	if err := os.Remove(outboxPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return EnvelopeRef{}, err
+	}
 	syncDir(t.folderDir(FolderInbox))
 
 	return EnvelopeRef{
@@ -236,7 +258,7 @@ func (t *LocalTransport) Poll(ctx context.Context, toAgent string) ([]InboundEnv
 	}
 
 	inboxDir := t.folderDir(FolderInbox)
-	entries, err := os.ReadDir(inboxDir)
+	entries, err := readDirNoFollow(inboxDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotInitialized
@@ -408,14 +430,30 @@ func (t *LocalTransport) DeadLetter(ctx context.Context, ref EnvelopeRef, rec De
 	if err != nil {
 		return EnvelopeRef{}, err
 	}
+	if err := checkRegularSource(tmpPath); err != nil {
+		if errors.Is(err, ErrSymlinkNotAllowed) {
+			_ = os.Remove(tmpPath)
+			return EnvelopeRef{}, err
+		}
+		if !errors.Is(err, ErrNotFound) {
+			_ = os.Rename(tmpPath, srcPath)
+		}
+		return EnvelopeRef{}, err
+	}
+
+	rollbackClaim := func() {
+		_ = os.Rename(tmpPath, srcPath)
+	}
 
 	finalPath := targetPath
 	err = os.Link(tmpPath, finalPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			rollbackClaim()
 			return EnvelopeRef{}, ErrNotFound
 		}
 		if !errors.Is(err, os.ErrExist) {
+			rollbackClaim()
 			return EnvelopeRef{}, err
 		}
 
@@ -424,10 +462,12 @@ func (t *LocalTransport) DeadLetter(ctx context.Context, ref EnvelopeRef, rec De
 		for attempt := 0; attempt < 8; attempt++ {
 			suffixedName, sErr := deadLetterCollisionName(ref.Filename)
 			if sErr != nil {
+				rollbackClaim()
 				return EnvelopeRef{}, sErr
 			}
 			candPath, rErr := ResolveSafeChild(deadDir, suffixedName)
 			if rErr != nil {
+				rollbackClaim()
 				return EnvelopeRef{}, rErr
 			}
 			linkErr := os.Link(tmpPath, candPath)
@@ -437,19 +477,18 @@ func (t *LocalTransport) DeadLetter(ctx context.Context, ref EnvelopeRef, rec De
 				break
 			}
 			if errors.Is(linkErr, os.ErrNotExist) {
+				rollbackClaim()
 				return EnvelopeRef{}, ErrNotFound
 			}
 			if !errors.Is(linkErr, os.ErrExist) {
+				rollbackClaim()
 				return EnvelopeRef{}, linkErr
 			}
 		}
 		if !linked {
+			rollbackClaim()
 			return EnvelopeRef{}, ErrAlreadyExists
 		}
-	}
-
-	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return EnvelopeRef{}, err
 	}
 
 	if rec.RecordedAt.IsZero() {
@@ -460,9 +499,17 @@ func (t *LocalTransport) DeadLetter(ctx context.Context, ref EnvelopeRef, rec De
 	}
 	recBytes, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
+		_ = os.Remove(finalPath)
+		rollbackClaim()
 		return EnvelopeRef{}, err
 	}
 	if err := WriteFileAtomic(t.tmpDir(), finalPath+".err", recBytes, t.cfg.FilePerm); err != nil {
+		_ = os.Remove(finalPath)
+		rollbackClaim()
+		return EnvelopeRef{}, err
+	}
+
+	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return EnvelopeRef{}, err
 	}
 	syncDir(deadDir)
@@ -544,7 +591,7 @@ func (t *LocalTransport) List(ctx context.Context, filter ListFilter) ([]StoredM
 			return nil, err
 		}
 		dir := t.folderDir(folder)
-		entries, err := os.ReadDir(dir)
+		entries, err := readDirNoFollow(dir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, ErrNotInitialized

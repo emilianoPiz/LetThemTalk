@@ -32,6 +32,7 @@ type Message struct {
 	HopCount  int       `json:"hop_count"`
 	MaxHops   int       `json:"max_hops"`
 	Status    Status    `json:"status"`
+	Signature string    `json:"signature,omitempty"`
 	Body      string    `json:"body"`
 }
 
@@ -46,4 +47,7 @@ var (
 	ErrInvalidFieldValue   = errors.New("message: invalid frontmatter field value")
 	ErrInvalidIdentifier   = errors.New("message: invalid safe identifier")
 	ErrMessageTooLarge     = errors.New("message: raw message exceeds maximum allowed size")
+	ErrInvalidSignature    = errors.New("message: invalid signature")
+	ErrMissingSignature    = errors.New("message: missing signature")
+	ErrEmptySigningKey     = errors.New("message: signing key must not be empty")
 )

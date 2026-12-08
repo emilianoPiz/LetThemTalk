@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -127,26 +128,72 @@ func (a *App) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 // evitando la creazione accidentale di .state/dedup/ su un bus non inizializzato,
 // ma riconoscendo anche un bus clonato da Git con solo alcune sottocartelle o bus.json.
 func isBusInitialized(busDir string) bool {
-	rootInfo, err := os.Stat(busDir)
-	if err != nil || !rootInfo.IsDir() {
+	if transport.ValidateSubdirNoSymlink(busDir, "") != nil {
 		return false
 	}
-	stateFile := filepath.Join(busDir, transport.DirInternalState, "bus.json")
-	if info, err := os.Lstat(stateFile); err == nil && info.Mode().IsRegular() {
-		return true
+	if transport.ValidateSubdirNoSymlink(busDir, transport.DirInternalState) == nil {
+		stateFile := filepath.Join(busDir, transport.DirInternalState, "bus.json")
+		if info, err := os.Lstat(stateFile); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			return true
+		}
 	}
 	markers := []string{
-		filepath.Join(busDir, string(transport.FolderInbox)),
-		filepath.Join(busDir, string(transport.FolderOutbox)),
-		filepath.Join(busDir, string(transport.FolderProcessed)),
-		filepath.Join(busDir, string(transport.FolderDeadLetter)),
-		filepath.Join(busDir, transport.DirInternalState),
-		filepath.Join(busDir, transport.DirInternalState, "dedup"),
+		string(transport.FolderInbox),
+		string(transport.FolderOutbox),
+		string(transport.FolderProcessed),
+		string(transport.FolderDeadLetter),
+		transport.DirInternalState,
+		filepath.Join(transport.DirInternalState, "dedup"),
 	}
-	for _, dir := range markers {
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+	for _, rel := range markers {
+		if transport.ValidateSubdirNoSymlink(busDir, rel) == nil {
 			return true
 		}
 	}
 	return false
+}
+
+const maxHMACKeyBytes = 64 << 10
+
+func resolveHMACKey(keyFileFlag string, keyFileSet bool) ([]byte, int, error) {
+	if keyFileSet {
+		if strings.TrimSpace(keyFileFlag) == "" {
+			return nil, 2, errors.New("--hmac-key-file must not be empty")
+		}
+		return readHMACKeyFile(keyFileFlag)
+	}
+	if envFile, ok := os.LookupEnv("MDBUS_HMAC_KEY_FILE"); ok {
+		if strings.TrimSpace(envFile) == "" {
+			return nil, 2, errors.New("MDBUS_HMAC_KEY_FILE must not be empty")
+		}
+		return readHMACKeyFile(envFile)
+	}
+	if envKey, ok := os.LookupEnv("MDBUS_HMAC_KEY"); ok {
+		if envKey == "" {
+			return nil, 2, errors.New("MDBUS_HMAC_KEY must not be empty")
+		}
+		return []byte(envKey), 0, nil
+	}
+	return nil, 0, nil
+}
+
+func readHMACKeyFile(path string) ([]byte, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 1, fmt.Errorf("open hmac key file %s: %w", path, err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxHMACKeyBytes+1))
+	if err != nil {
+		return nil, 1, fmt.Errorf("read hmac key file %s: %w", path, err)
+	}
+	if len(raw) > maxHMACKeyBytes {
+		return nil, 2, fmt.Errorf("hmac key file %s exceeds maximum %d bytes", path, maxHMACKeyBytes)
+	}
+	trimmed := bytes.TrimRight(raw, "\r\n")
+	if len(trimmed) == 0 {
+		return nil, 2, fmt.Errorf("hmac key file %s must not be empty", path)
+	}
+	return trimmed, 0, nil
 }

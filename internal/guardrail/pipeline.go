@@ -19,6 +19,13 @@ type Pipeline struct {
 
 // NewPipeline creates a guardrail Pipeline with the provided configuration and DedupStore.
 func NewPipeline(cfg Config, dedup DedupStore) (*Pipeline, error) {
+	if cfg.RequireSignature && len(cfg.HMACKey) == 0 {
+		return nil, ErrMissingHMACKey
+	}
+	if len(cfg.HMACKey) > 0 {
+		cfg.HMACKey = bytes.Clone(cfg.HMACKey)
+	}
+
 	defaults := DefaultConfig()
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaults.MaxBodyBytes
@@ -59,6 +66,19 @@ func (p *Pipeline) EvaluateInbound(ctx context.Context, raw []byte, sourceName s
 			Reason:    err.Error(),
 			Err:       err,
 			ClaimedID: "",
+		}
+	}
+
+	if len(p.cfg.HMACKey) > 0 && (p.cfg.RequireSignature || msg.Signature != "") {
+		if sigErr := message.VerifySignature(msg, p.cfg.HMACKey); sigErr != nil {
+			return EvaluationResult{
+				Decision:  DecisionDeadLetter,
+				Code:      "INVALID_SIGNATURE",
+				Reason:    sigErr.Error(),
+				Message:   &msg,
+				Err:       fmt.Errorf("%w: %v", ErrInvalidSignature, sigErr),
+				ClaimedID: "",
+			}
 		}
 	}
 
@@ -170,11 +190,25 @@ func (p *Pipeline) PrepareOutbound(ctx context.Context, msg message.Message, for
 			return message.Message{}, ErrDuplicateID
 		}
 	}
+	var out message.Message
 	if forward {
-		return p.loop.NextHop(msg)
+		var err error
+		out, err = p.loop.NextHop(msg)
+		if err != nil {
+			return message.Message{}, err
+		}
+	} else {
+		if err := p.loop.Check(msg); err != nil {
+			return message.Message{}, err
+		}
+		out = msg
 	}
-	if err := p.loop.Check(msg); err != nil {
-		return message.Message{}, err
+	if len(p.cfg.HMACKey) > 0 {
+		signed, err := message.Sign(out, p.cfg.HMACKey)
+		if err != nil {
+			return message.Message{}, err
+		}
+		out = signed
 	}
-	return msg, nil
+	return out, nil
 }

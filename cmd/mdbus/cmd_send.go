@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,18 +25,19 @@ type sendResult struct {
 func (a *App) runSend(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	var (
-		busDir    string
-		fromAgent string
-		toAgent   string
-		threadID  string
-		msgID     string
-		hopCount  int
-		maxHops   int
-		forward   bool
-		statusRaw string
-		body      string
-		bodyFile  string
-		jsonOut   bool
+		busDir      string
+		fromAgent   string
+		toAgent     string
+		threadID    string
+		msgID       string
+		hopCount    int
+		maxHops     int
+		forward     bool
+		statusRaw   string
+		body        string
+		bodyFile    string
+		hmacKeyFile string
+		jsonOut     bool
 	)
 
 	fs.StringVar(&busDir, "bus", ".mdbus", "path to the mdbus root directory")
@@ -49,19 +51,22 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 	fs.StringVar(&statusRaw, "status", string(message.StatusPending), "message lifecycle status")
 	fs.StringVar(&body, "body", "", "inline markdown body")
 	fs.StringVar(&bodyFile, "body-file", "", "path to markdown body file ('-' for stdin)")
+	fs.StringVar(&hmacKeyFile, "hmac-key-file", "", "path to shared HMAC-SHA256 key file")
 	fs.BoolVar(&jsonOut, "json", false, "output result as JSON")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	var bodySet, bodyFileSet bool
+	var bodySet, bodyFileSet, hmacKeyFileSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "body":
 			bodySet = true
 		case "body-file":
 			bodyFileSet = true
+		case "hmac-key-file":
+			hmacKeyFileSet = true
 		}
 	})
 
@@ -107,15 +112,33 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 		return 2
 	}
 
+	hmacKey, keyExit, keyErr := resolveHMACKey(hmacKeyFile, hmacKeyFileSet)
+	if keyErr != nil {
+		fmt.Fprintf(a.stderr, "mdbus send: %v\n", keyErr)
+		return keyExit
+	}
+
 	if bodyFileSet {
-		var raw []byte
+		maxBodyBytes := guardrail.DefaultConfig().MaxBodyBytes
+		var r io.Reader
 		if bodyFile == "-" {
-			raw, err = io.ReadAll(a.stdin)
+			r = a.stdin
 		} else {
-			raw, err = os.ReadFile(bodyFile)
+			f, openErr := os.Open(bodyFile)
+			if openErr != nil {
+				fmt.Fprintf(a.stderr, "mdbus send: read body: %v\n", openErr)
+				return 1
+			}
+			defer f.Close()
+			r = f
 		}
-		if err != nil {
-			fmt.Fprintf(a.stderr, "mdbus send: read body: %v\n", err)
+		raw, readErr := io.ReadAll(io.LimitReader(r, int64(maxBodyBytes)+1))
+		if readErr != nil {
+			fmt.Fprintf(a.stderr, "mdbus send: read body: %v\n", readErr)
+			return 1
+		}
+		if len(raw) > maxBodyBytes {
+			fmt.Fprintf(a.stderr, "mdbus send: body exceeds maximum allowed size (%d bytes)\n", maxBodyBytes)
 			return 1
 		}
 		body = string(raw)
@@ -139,6 +162,10 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 	// Verifica preliminare di inizializzazione prima di invocare newDedup,
 	// evitando di creare .state/dedup/ come side-effect su un bus non inizializzato.
 	if !isBusInitialized(busDir) {
+		if symErr := transport.ValidateSubdirNoSymlink(busDir, ""); errors.Is(symErr, transport.ErrSymlinkNotAllowed) {
+			fmt.Fprintf(a.stderr, "mdbus send: %v\n", symErr)
+			return 1
+		}
 		fmt.Fprintf(a.stderr, "mdbus send: %v\n", transport.ErrNotInitialized)
 		return 1
 	}
@@ -153,7 +180,9 @@ func (a *App) runSend(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
 		return 1
 	}
-	pipeline, err := guardrail.NewPipeline(guardrail.DefaultConfig(), dedup)
+	pipelineCfg := guardrail.DefaultConfig()
+	pipelineCfg.HMACKey = hmacKey
+	pipeline, err := guardrail.NewPipeline(pipelineCfg, dedup)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "mdbus send: %v\n", err)
 		return 1

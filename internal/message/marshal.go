@@ -25,6 +25,9 @@ func Marshal(msg Message) ([]byte, error) {
 	writeKV(&buf, "hop_count", strconv.Itoa(msg.HopCount))
 	writeKV(&buf, "max_hops", strconv.Itoa(msg.MaxHops))
 	writeKV(&buf, "status", string(msg.Status))
+	if msg.Signature != "" {
+		writeKV(&buf, "signature", msg.Signature)
+	}
 
 	buf.WriteString(FrontmatterDelimiter)
 	buf.WriteByte('\n')

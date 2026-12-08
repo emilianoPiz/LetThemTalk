@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/emilianoPiz/LetThemTalk/internal/guardrail"
@@ -59,15 +61,22 @@ type hookRetryState struct {
 
 type hookRetryTracker struct {
 	busDir       string
+	stderr       io.Writer
 	backoffUntil map[string]time.Time
 	attempts     map[string]int
+	idByFile     map[string]string
 }
 
-func newHookRetryTracker(busDir string) *hookRetryTracker {
+func newHookRetryTracker(busDir string, stderr io.Writer) *hookRetryTracker {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	return &hookRetryTracker{
 		busDir:       busDir,
+		stderr:       stderr,
 		backoffUntil: make(map[string]time.Time),
 		attempts:     make(map[string]int),
+		idByFile:     make(map[string]string),
 	}
 }
 
@@ -86,66 +95,124 @@ func (t *hookRetryTracker) InBackoff(filename string, now time.Time) bool {
 }
 
 func (t *hookRetryTracker) Prune(envelopes []transport.InboundEnvelope) {
-	if len(t.backoffUntil) == 0 {
-		return
-	}
-	present := make(map[string]struct{}, len(envelopes))
+	presentFiles := make(map[string]struct{}, len(envelopes))
+	presentIDs := make(map[string]struct{}, len(envelopes))
 	for _, env := range envelopes {
-		present[env.Ref.Filename] = struct{}{}
+		presentFiles[env.Ref.Filename] = struct{}{}
+		if env.Ref.ID != "" {
+			presentIDs[env.Ref.ID] = struct{}{}
+		}
 	}
 	for name := range t.backoffUntil {
-		if _, ok := present[name]; !ok {
+		if _, ok := presentFiles[name]; !ok {
 			delete(t.backoffUntil, name)
+		}
+	}
+	for name, id := range t.idByFile {
+		if _, ok := presentFiles[name]; !ok {
+			delete(t.idByFile, name)
+			delete(t.attempts, id)
+		}
+	}
+	mappedIDs := make(map[string]struct{}, len(t.idByFile))
+	for _, id := range t.idByFile {
+		mappedIDs[id] = struct{}{}
+	}
+	for id := range t.attempts {
+		if _, inEnvs := presentIDs[id]; !inEnvs {
+			if _, mapped := mappedIDs[id]; !mapped {
+				delete(t.attempts, id)
+			}
 		}
 	}
 }
 
 func (t *hookRetryTracker) loadAttempts(msgID string) int {
-	if count, ok := t.attempts[msgID]; ok {
-		return count
+	stateErr := transport.ValidateSubdirNoSymlink(t.busDir, transport.DirInternalState)
+	if stateErr != nil {
+		if !errors.Is(stateErr, os.ErrNotExist) {
+			fmt.Fprintf(t.stderr, "mdbus watch: retry state dir: %v\n", stateErr)
+		}
+		return t.attempts[msgID]
 	}
-	path := t.stateFilePath(msgID)
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return 0
+
+	retriesRel := filepath.Join(transport.DirInternalState, "retries")
+	retriesErr := transport.ValidateSubdirNoSymlink(t.busDir, retriesRel)
+	if retriesErr != nil {
+		if errors.Is(retriesErr, os.ErrNotExist) {
+			delete(t.attempts, msgID)
+			return 0
+		}
+		fmt.Fprintf(t.stderr, "mdbus watch: retry state dir: %v\n", retriesErr)
+		return t.attempts[msgID]
 	}
-	f, err := os.Open(path)
+
+	raw, err := transport.ReadLimitedFileNoFollow(t.stateFilePath(msgID), 64<<10)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			delete(t.attempts, msgID)
+			return 0
+		}
+		fmt.Fprintf(t.stderr, "mdbus watch: read retry state %s: %v\n", msgID, err)
+		return t.attempts[msgID]
 	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
-	if err != nil {
-		return 0
-	}
+
 	var st hookRetryState
 	if json.Unmarshal(raw, &st) == nil && st.Attempts > 0 {
 		t.attempts[msgID] = st.Attempts
 		return st.Attempts
 	}
+	delete(t.attempts, msgID)
 	return 0
+}
+
+func (t *hookRetryTracker) ensureRetriesAndTmp() error {
+	tmpErr := transport.ValidateSubdirNoSymlink(t.busDir, transport.DirTemp)
+	if errors.Is(tmpErr, os.ErrNotExist) {
+		if mkErr := os.Mkdir(filepath.Join(t.busDir, transport.DirTemp), 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return mkErr
+		}
+		tmpErr = transport.ValidateSubdirNoSymlink(t.busDir, transport.DirTemp)
+	}
+	if tmpErr != nil {
+		return tmpErr
+	}
+
+	retriesRel := filepath.Join(transport.DirInternalState, "retries")
+	retriesErr := transport.ValidateSubdirNoSymlink(t.busDir, retriesRel)
+	if errors.Is(retriesErr, os.ErrNotExist) {
+		if mkErr := os.Mkdir(t.retriesDir(), 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return mkErr
+		}
+		retriesErr = transport.ValidateSubdirNoSymlink(t.busDir, retriesRel)
+	}
+	return retriesErr
 }
 
 func (t *hookRetryTracker) RecordFailure(filename, msgID, errMsg string, baseBackoff time.Duration, now time.Time) int {
 	attempts := t.loadAttempts(msgID) + 1
 	t.attempts[msgID] = attempts
+	t.idByFile[filename] = msgID
 
-	// Persist retry count only if the bus .state directory exists.
-	stateDir := filepath.Join(t.busDir, transport.DirInternalState)
-	if info, err := os.Stat(stateDir); err == nil && info.IsDir() {
-		retriesDir := t.retriesDir()
-		tmpDir := filepath.Join(t.busDir, transport.DirTemp)
-		if os.MkdirAll(retriesDir, 0o750) == nil && os.MkdirAll(tmpDir, 0o750) == nil {
+	// Persist retry count only if the bus .state directory exists and is symlink-safe.
+	if stateErr := transport.ValidateSubdirNoSymlink(t.busDir, transport.DirInternalState); stateErr == nil {
+		if dirErr := t.ensureRetriesAndTmp(); dirErr != nil {
+			fmt.Fprintf(t.stderr, "mdbus watch: retry state dir: %v\n", dirErr)
+		} else {
 			payload, mErr := json.Marshal(hookRetryState{
 				MessageID:  msgID,
 				Attempts:   attempts,
 				LastError:  errMsg,
 				LastFailed: now.UTC(),
 			})
-			if mErr == nil {
-				_ = transport.WriteFileAtomic(tmpDir, t.stateFilePath(msgID), payload, 0o640)
+			if mErr != nil {
+				fmt.Fprintf(t.stderr, "mdbus watch: marshal retry state: %v\n", mErr)
+			} else if wErr := transport.WriteFileAtomic(filepath.Join(t.busDir, transport.DirTemp), t.stateFilePath(msgID), payload, 0o640); wErr != nil {
+				fmt.Fprintf(t.stderr, "mdbus watch: persist retry state %s: %v\n", msgID, wErr)
 			}
 		}
+	} else if !errors.Is(stateErr, os.ErrNotExist) {
+		fmt.Fprintf(t.stderr, "mdbus watch: retry state dir: %v\n", stateErr)
 	}
 
 	if baseBackoff > 0 {
@@ -170,7 +237,18 @@ func (t *hookRetryTracker) RecordFailure(filename, msgID, errMsg string, baseBac
 func (t *hookRetryTracker) Clear(filename, msgID string) {
 	delete(t.backoffUntil, filename)
 	delete(t.attempts, msgID)
-	_ = os.Remove(t.stateFilePath(msgID))
+	delete(t.idByFile, filename)
+
+	retriesRel := filepath.Join(transport.DirInternalState, "retries")
+	if err := transport.ValidateSubdirNoSymlink(t.busDir, retriesRel); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(t.stderr, "mdbus watch: clear retry state dir: %v\n", err)
+		}
+		return
+	}
+	if err := os.Remove(t.stateFilePath(msgID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(t.stderr, "mdbus watch: remove retry state %s: %v\n", msgID, err)
+	}
 }
 
 func leaseRenewalInterval(lockTTL time.Duration) time.Duration {
@@ -196,6 +274,12 @@ func releaseClaim(dedup guardrail.DedupStore, parentCtx context.Context, id stri
 	_ = dedup.Release(cleanupCtx, id)
 }
 
+func commitClaim(dedup guardrail.DedupStore, parentCtx context.Context, rec guardrail.DedupRecord) error {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
+	defer cancel()
+	return dedup.Commit(commitCtx, rec)
+}
+
 func executeHook(ctx context.Context, hookBin string, hookArgs []string, input HookInput, timeout time.Duration) error {
 	hookCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -212,8 +296,16 @@ func executeHook(ctx context.Context, hookBin string, hookArgs []string, input H
 	cmd.Stderr = &stderrBuf
 
 	// Esporta esclusivamente i metadati già validati dal parser;
-	// il body grezzo o sanitizzato non viene mai passato tramite env var.
-	cmd.Env = append(os.Environ(),
+	// il body grezzo o sanitizzato e le chiavi HMAC non vengono mai passati tramite env var.
+	baseEnv := os.Environ()
+	filteredEnv := make([]string, 0, len(baseEnv)+8)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "MDBUS_HMAC_KEY=") || strings.HasPrefix(kv, "MDBUS_HMAC_KEY_FILE=") {
+			continue
+		}
+		filteredEnv = append(filteredEnv, kv)
+	}
+	cmd.Env = append(filteredEnv,
 		"MDBUS_MSG_ID="+input.Metadata.ID,
 		"MDBUS_THREAD_ID="+input.Metadata.ThreadID,
 		"MDBUS_FROM_AGENT="+input.Metadata.FromAgent,
@@ -243,8 +335,13 @@ func executeHookWithLease(
 	input HookInput,
 	timeout time.Duration,
 ) error {
+	hookCtx, hookCancel := context.WithCancel(ctx)
+	defer hookCancel()
+
 	var renewCancel context.CancelFunc
 	var renewDone chan struct{}
+	var renewMu sync.Mutex
+	var renewErr error
 
 	if renewer, ok := dedup.(guardrail.LeaseRenewer); ok && msgID != "" {
 		var renewCtx context.Context
@@ -260,17 +357,33 @@ func executeHookWithLease(
 				case <-renewCtx.Done():
 					return
 				case <-ticker.C:
-					_ = renewer.Renew(renewCtx, msgID)
+					if rErr := renewer.Renew(renewCtx, msgID); errors.Is(rErr, guardrail.ErrLockNotHeld) {
+						renewMu.Lock()
+						renewErr = guardrail.ErrLockNotHeld
+						renewMu.Unlock()
+						hookCancel()
+						return
+					}
 				}
 			}
 		}()
 	}
 
-	hookErr := executeHook(ctx, hookBin, hookArgs, input, timeout)
+	hookErr := executeHook(hookCtx, hookBin, hookArgs, input, timeout)
 
 	if renewCancel != nil {
 		renewCancel()
 		<-renewDone
+	}
+
+	renewMu.Lock()
+	rErr := renewErr
+	renewMu.Unlock()
+	if rErr != nil {
+		if hookErr == nil {
+			return guardrail.ErrLockNotHeld
+		}
+		return fmt.Errorf("%w: %v", guardrail.ErrLockNotHeld, hookErr)
 	}
 	return hookErr
 }
@@ -289,6 +402,8 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 		once                  bool
 		deadLetterOnHookError bool
 		jsonOut               bool
+		hmacKeyFile           string
+		requireSignature      bool
 	)
 
 	fs.StringVar(&busDir, "bus", ".mdbus", "path to the mdbus root directory")
@@ -302,10 +417,19 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 	fs.BoolVar(&once, "once", false, "run a single poll cycle and exit")
 	fs.BoolVar(&deadLetterOnHookError, "dead-letter-on-hook-error", false, "move message immediately to dead-letter if hook fails")
 	fs.BoolVar(&jsonOut, "json", false, "emit NDJSON events on stdout")
+	fs.StringVar(&hmacKeyFile, "hmac-key-file", "", "path to shared HMAC-SHA256 key file")
+	fs.BoolVar(&requireSignature, "require-signature", false, "reject unsigned inbound messages")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
+
+	var hmacKeyFileSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "hmac-key-file" {
+			hmacKeyFileSet = true
+		}
+	})
 
 	if busDir == "" {
 		fmt.Fprintln(a.stderr, "mdbus watch: --bus must not be empty")
@@ -340,6 +464,16 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 		return 2
 	}
 
+	hmacKey, keyExit, keyErr := resolveHMACKey(hmacKeyFile, hmacKeyFileSet)
+	if keyErr != nil {
+		fmt.Fprintf(a.stderr, "mdbus watch: %v\n", keyErr)
+		return keyExit
+	}
+	if requireSignature && len(hmacKey) == 0 {
+		fmt.Fprintln(a.stderr, "mdbus watch: --require-signature requires an HMAC key (--hmac-key-file, MDBUS_HMAC_KEY_FILE, or MDBUS_HMAC_KEY)")
+		return 2
+	}
+
 	absBusDir, err := filepath.Abs(busDir)
 	if err != nil {
 		absBusDir = busDir
@@ -351,9 +485,26 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 		return 1
 	}
 
+	if _, isLocal := tr.(*transport.LocalTransport); isLocal {
+		if !isBusInitialized(busDir) {
+			if symErr := transport.ValidateSubdirNoSymlink(busDir, ""); errors.Is(symErr, transport.ErrSymlinkNotAllowed) {
+				fmt.Fprintf(a.stderr, "mdbus watch: %v\n", symErr)
+				return 1
+			}
+			fmt.Fprintf(a.stderr, "mdbus watch: %v\n", transport.ErrNotInitialized)
+			return 1
+		}
+		if rErr := transport.ValidateSubdirNoSymlink(absBusDir, filepath.Join(transport.DirInternalState, "retries")); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr, "mdbus watch: %v\n", rErr)
+			return 1
+		}
+	}
+
 	pipelineCfg := guardrail.DefaultConfig()
 	lockTTL := guardrail.EffectiveLockTTL(pipelineCfg.LockTTL, hookTimeout)
 	pipelineCfg.LockTTL = lockTTL
+	pipelineCfg.HMACKey = hmacKey
+	pipelineCfg.RequireSignature = requireSignature
 
 	dedup, err := a.newDedup(busDir, lockTTL)
 	if err != nil {
@@ -388,7 +539,7 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 			ev.Timestamp, ev.Event, ev.SourceFile, ev.MessageID, ev.Code)
 	}
 
-	retries := newHookRetryTracker(absBusDir)
+	retries := newHookRetryTracker(absBusDir, a.stderr)
 
 	pollCycle := func() error {
 		envelopes, pollErr := tr.Poll(ctx, agent)
@@ -458,11 +609,11 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 						drec.FromAgent = res.Message.FromAgent
 						drec.ToAgent = res.Message.ToAgent
 					}
-					if cErr := dedup.Commit(ctx, drec); cErr != nil {
+					if cErr := commitClaim(dedup, ctx, drec); cErr != nil {
 						fmt.Fprintf(a.stderr, "mdbus watch: commit dedup %s: %v\n", res.ClaimedID, cErr)
 					}
 				}
-				if res.Message != nil {
+				if res.Message != nil && res.Code != "INVALID_SIGNATURE" {
 					retries.Clear(env.Ref.Filename, res.Message.ID)
 				}
 				ev := watchEvent{
@@ -526,7 +677,7 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 						fmt.Fprintf(a.stderr, "mdbus watch: ack %s: %v\n", env.Ref.Filename, ackErr)
 						continue
 					}
-					if cErr := dedup.Commit(ctx, guardrail.DedupRecord{
+					if cErr := commitClaim(dedup, ctx, guardrail.DedupRecord{
 						MessageID:  res.ClaimedID,
 						ThreadID:   res.Message.ThreadID,
 						FromAgent:  res.Message.FromAgent,
@@ -543,6 +694,19 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 						ThreadID:   res.Message.ThreadID,
 						SourceFile: env.Ref.Filename,
 						Code:       "OK",
+					})
+					continue
+				}
+
+				if errors.Is(hookErr, guardrail.ErrLockNotHeld) {
+					releaseClaim(dedup, ctx, res.ClaimedID)
+					emit(watchEvent{
+						Event:      "lock_lost",
+						MessageID:  res.Message.ID,
+						ThreadID:   res.Message.ThreadID,
+						SourceFile: env.Ref.Filename,
+						Code:       "LOCK_NOT_HELD",
+						Reason:     hookErr.Error(),
 					})
 					continue
 				}
@@ -579,7 +743,7 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 						fmt.Fprintf(a.stderr, "mdbus watch: dead-letter hook error %s: %v\n", env.Ref.Filename, dlErr)
 						continue
 					}
-					if cErr := dedup.Commit(ctx, guardrail.DedupRecord{
+					if cErr := commitClaim(dedup, ctx, guardrail.DedupRecord{
 						MessageID:  res.ClaimedID,
 						ThreadID:   res.Message.ThreadID,
 						FromAgent:  res.Message.FromAgent,
@@ -630,7 +794,7 @@ func (a *App) runWatch(ctx context.Context, args []string) int {
 						fmt.Fprintf(a.stderr, "mdbus watch: dead-letter max retries %s: %v\n", env.Ref.Filename, dlErr)
 						continue
 					}
-					if cErr := dedup.Commit(ctx, guardrail.DedupRecord{
+					if cErr := commitClaim(dedup, ctx, guardrail.DedupRecord{
 						MessageID:  res.ClaimedID,
 						ThreadID:   res.Message.ThreadID,
 						FromAgent:  res.Message.FromAgent,

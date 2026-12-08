@@ -20,8 +20,10 @@ import (
 )
 
 type capturedHookPayload struct {
-	Input HookInput         `json:"input"`
-	Env   map[string]string `json:"env"`
+	Input             HookInput         `json:"input"`
+	Env               map[string]string `json:"env"`
+	HasHMACKeyEnv     bool              `json:"has_hmac_key_env"`
+	HasHMACKeyFileEnv bool              `json:"has_hmac_key_file_env"`
 }
 
 func TestHelperHookProcess(t *testing.T) {
@@ -74,9 +76,17 @@ func TestHelperHookProcess(t *testing.T) {
 		"MDBUS_BODY_SHA256": os.Getenv("MDBUS_BODY_SHA256"),
 	}
 
+	_, hasHMACKey := os.LookupEnv("MDBUS_HMAC_KEY")
+	_, hasHMACKeyFile := os.LookupEnv("MDBUS_HMAC_KEY_FILE")
+
 	outPath := os.Getenv("MDBUS_TEST_HOOK_OUT")
 	if outPath != "" {
-		b, _ := json.Marshal(capturedHookPayload{Input: in, Env: envMap})
+		b, _ := json.Marshal(capturedHookPayload{
+			Input:             in,
+			Env:               envMap,
+			HasHMACKeyEnv:     hasHMACKey,
+			HasHMACKeyFileEnv: hasHMACKeyFile,
+		})
 		if wErr := os.WriteFile(outPath, b, 0o600); wErr != nil {
 			os.Exit(4)
 		}
@@ -834,4 +844,643 @@ func (m *memoryDedup) Has(_ context.Context, id string) (bool, error) {
 
 func (m *memoryDedup) Seed(context.Context, ...string) (int, error) {
 	return 0, nil
+}
+
+func TestWatchUninitializedBusFailsWithoutCreatingDedup(t *testing.T) {
+	uninitDir := filepath.Join(t.TempDir(), "uninitialized-watch")
+	var stdout, stderr bytes.Buffer
+
+	code := Run(context.Background(), []string{
+		"watch", "--bus", uninitDir,
+		"--agent", "bob",
+		"--hook", os.Args[0],
+		"--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--once",
+	}, nil, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on uninitialized bus, got %d (stderr=%s)", code, stderr.String())
+	}
+	if _, err := os.Lstat(filepath.Join(uninitDir, transport.DirInternalState, "dedup")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .state/dedup not to be created on uninitialized bus, err=%v", err)
+	}
+}
+
+func TestCLISymlinkRejectionsInitSendWatch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("init_rejects_symlinked_root_inbox_and_state", func(t *testing.T) {
+		// Symlinked bus root
+		base := t.TempDir()
+		realRoot := filepath.Join(base, "real-bus")
+		if err := os.MkdirAll(realRoot, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		symRoot := filepath.Join(base, "sym-bus")
+		if err := os.Symlink(realRoot, symRoot); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := Run(ctx, []string{"init", "--bus", symRoot}, nil, &stdout, &stderr); code != 1 {
+			t.Fatalf("init(symlink root) expected exit 1, got %d", code)
+		}
+
+		// Symlinked inbox and .state
+		for _, sub := range []string{string(transport.FolderInbox), transport.DirInternalState} {
+			busDir := filepath.Join(t.TempDir(), "bus-"+sub)
+			outside := filepath.Join(t.TempDir(), "outside")
+			if err := os.MkdirAll(busDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(outside, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(busDir, sub)); err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 1 {
+				t.Fatalf("init(symlink %s) expected exit 1, got %d (stderr=%s)", sub, code, stderr.String())
+			}
+		}
+	})
+
+	t.Run("send_and_watch_reject_symlinked_dirs", func(t *testing.T) {
+		for _, sub := range []string{
+			string(transport.FolderInbox),
+			transport.DirInternalState,
+			filepath.Join(transport.DirInternalState, "retries"),
+		} {
+			sub := sub
+			t.Run("subdir_"+strings.ReplaceAll(sub, string(filepath.Separator), "_"), func(t *testing.T) {
+				busDir := filepath.Join(t.TempDir(), "bus")
+				var stdout, stderr bytes.Buffer
+				if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+					t.Fatalf("init failed: %s", stderr.String())
+				}
+				// Ensure .state/retries exists before swapping if testing retries
+				target := filepath.Join(busDir, sub)
+				if err := os.MkdirAll(target, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				moved := filepath.Join(t.TempDir(), "moved")
+				if err := os.Rename(target, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(moved, target); err != nil {
+					t.Fatal(err)
+				}
+
+				if sub != filepath.Join(transport.DirInternalState, "retries") {
+					stdout.Reset()
+					stderr.Reset()
+					if code := Run(ctx, []string{
+						"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--body", "hi",
+					}, nil, &stdout, &stderr); code != 1 {
+						t.Fatalf("send(symlink %s) expected exit 1, got %d (stderr=%s)", sub, code, stderr.String())
+					}
+				}
+
+				stdout.Reset()
+				stderr.Reset()
+				if code := Run(ctx, []string{
+					"watch", "--bus", busDir, "--agent", "bob",
+					"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+					"--once",
+				}, nil, &stdout, &stderr); code != 1 {
+					t.Fatalf("watch(symlink %s) expected exit 1, got %d (stderr=%s)", sub, code, stderr.String())
+				}
+			})
+		}
+	})
+}
+
+type spyRenewDedup struct {
+	guardrail.DedupStore
+	renewFn func(ctx context.Context, id string) error
+}
+
+func (s *spyRenewDedup) Renew(ctx context.Context, id string) error {
+	return s.renewFn(ctx, id)
+}
+
+func TestExecuteHookWithLease_SimulatedLeaseLossCancelsHook(t *testing.T) {
+	dir := t.TempDir()
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	ttl := 40 * time.Millisecond
+	store1, err := guardrail.NewFileDedupStore(dir, ttl, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store2, err := guardrail.NewFileDedupStore(dir, ttl, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	msgID := "msg-lease-loss-1"
+	st, err := store1.Claim(ctx, msgID)
+	if err != nil || st != guardrail.ClaimAcquired {
+		t.Fatalf("store1.Claim: (%v, %v)", st, err)
+	}
+
+	var renewCalls int
+	var renewMu sync.Mutex
+	reclaimed := make(chan struct{})
+	var onceReclaim sync.Once
+
+	spy := &spyRenewDedup{
+		DedupStore: store1,
+		renewFn: func(rCtx context.Context, id string) error {
+			renewMu.Lock()
+			renewCalls++
+			callNum := renewCalls
+			renewMu.Unlock()
+
+			// On the 2nd renewal tick, simulate TTL expiry + another worker reclaiming the lock.
+			if callNum == 2 {
+				advance(ttl + 20*time.Millisecond)
+				st2, claimErr := store2.Claim(rCtx, id)
+				if claimErr != nil || st2 != guardrail.ClaimAcquired {
+					t.Errorf("store2.Claim during simulated lease loss: (%v, %v)", st2, claimErr)
+				}
+				onceReclaim.Do(func() { close(reclaimed) })
+			}
+			return store1.Renew(rCtx, id)
+		},
+	}
+
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "sleep")
+	t.Setenv("MDBUS_TEST_HOOK_SLEEP_MS", "5000")
+
+	start := time.Now()
+	hookErr := executeHookWithLease(
+		ctx,
+		spy,
+		ttl,
+		msgID,
+		os.Args[0],
+		[]string{"-test.run=^TestHelperHookProcess$"},
+		HookInput{
+			Metadata: guardrail.TrustedMetadata{
+				ID:        msgID,
+				FromAgent: "alice",
+				ToAgent:   "bob",
+				ThreadID:  "thr-lease-loss",
+				MaxHops:   5,
+				Status:    message.StatusPending,
+			},
+		},
+		10*time.Second,
+	)
+	elapsed := time.Since(start)
+
+	if !errors.Is(hookErr, guardrail.ErrLockNotHeld) {
+		t.Fatalf("expected ErrLockNotHeld from executeHookWithLease, got %v", hookErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected hook to be cancelled quickly on lease loss, took %v", elapsed)
+	}
+	select {
+	case <-reclaimed:
+	default:
+		t.Fatalf("expected store2 reclaim to have occurred")
+	}
+
+	// Releasing store1 after lease loss must leave store2's active lease intact.
+	releaseClaim(store1, ctx, msgID)
+	if err := store2.Renew(ctx, msgID); err != nil {
+		t.Fatalf("store2.Renew failed after store1 release: %v", err)
+	}
+}
+
+func TestHookRetryTrackerPruneAndMultiWatcherPersistence(t *testing.T) {
+	busDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(busDir, transport.DirInternalState), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(busDir, transport.DirTemp), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderrA, stderrB bytes.Buffer
+	trackerA := newHookRetryTracker(busDir, &stderrA)
+	trackerB := newHookRetryTracker(busDir, &stderrB)
+	now := time.Now().UTC()
+
+	// 1. Multi-watcher persistence: A records attempt 1, B sees it and increments to 2.
+	a1 := trackerA.RecordFailure("msg-mw.md", "msg-mw", "err1", 10*time.Millisecond, now)
+	if a1 != 1 {
+		t.Fatalf("trackerA attempt = %d, want 1", a1)
+	}
+	a2 := trackerB.RecordFailure("msg-mw.md", "msg-mw", "err2", 10*time.Millisecond, now)
+	if a2 != 2 {
+		t.Fatalf("trackerB attempt = %d, want 2", a2)
+	}
+
+	// 2. B clears retry state on disk -> A must immediately see 0 (not stale cached 1).
+	trackerB.Clear("msg-mw.md", "msg-mw")
+	if got := trackerA.loadAttempts("msg-mw"); got != 0 {
+		t.Fatalf("trackerA.loadAttempts after trackerB.Clear = %d, want 0", got)
+	}
+
+	// 3. Prune clears attempts, idByFile, and backoffUntil when message disappears from inbox/.
+	trackerA.RecordFailure("msg-gone.md", "msg-gone", "err", time.Minute, now)
+	trackerA.RecordFailure("msg-keep.md", "msg-keep", "err", time.Minute, now)
+	trackerA.Prune([]transport.InboundEnvelope{
+		{Ref: transport.EnvelopeRef{ID: "msg-keep", Filename: "msg-keep.md"}},
+	})
+	if _, ok := trackerA.attempts["msg-gone"]; ok {
+		t.Fatalf("expected msg-gone pruned from attempts")
+	}
+	if _, ok := trackerA.backoffUntil["msg-gone.md"]; ok {
+		t.Fatalf("expected msg-gone.md pruned from backoffUntil")
+	}
+	if trackerA.attempts["msg-keep"] != 1 {
+		t.Fatalf("expected msg-keep attempts preserved, got %d", trackerA.attempts["msg-keep"])
+	}
+
+	// 4. Runtime symlink swap on .state/retries logs ErrSymlinkNotAllowed and skips writing.
+	retriesDir := filepath.Join(busDir, transport.DirInternalState, "retries")
+	outside := filepath.Join(t.TempDir(), "outside-retries")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(retriesDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, retriesDir); err != nil {
+		t.Fatal(err)
+	}
+	trackerA.RecordFailure("msg-sym.md", "msg-sym", "err", 10*time.Millisecond, now)
+	if !strings.Contains(stderrA.String(), "symlink") {
+		t.Fatalf("expected symlink error logged to stderr, got %q", stderrA.String())
+	}
+}
+
+func TestCLI_HMACSendWatchAndKeySecrecy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("end_to_end_signed_tampered_unsigned_and_env_stripping", func(t *testing.T) {
+		busDir := filepath.Join(t.TempDir(), "bus")
+		var stdout, stderr bytes.Buffer
+		if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+
+		keyFile := filepath.Join(t.TempDir(), "hmac.key")
+		key := "top-secret-e2e-hmac-key"
+		if err := os.WriteFile(keyFile, []byte(key+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Send valid signed message via --hmac-key-file.
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"send", "--bus", busDir,
+			"--from", "alice", "--to", "bob",
+			"--id", "msg-signed-ok", "--thread", "thr-hmac",
+			"--hmac-key-file", keyFile,
+			"--body", "authenticated payload",
+		}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("send with --hmac-key-file failed (exit %d): %s", code, stderr.String())
+		}
+
+		// Place an unsigned message directly in inbox/.
+		unsignedRaw, err := message.Marshal(message.Message{
+			ID:        "msg-unsigned-bad",
+			Timestamp: time.Now().UTC(),
+			FromAgent: "alice",
+			ToAgent:   "bob",
+			ThreadID:  "thr-hmac",
+			HopCount:  0,
+			MaxHops:   5,
+			Status:    message.StatusPending,
+			Body:      "unsigned",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(busDir, string(transport.FolderInbox), "msg-unsigned-bad.md"), unsignedRaw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		// Place a tampered signed message directly in inbox/.
+		signedForTamper, err := message.Sign(message.Message{
+			ID:        "msg-tampered-bad",
+			Timestamp: time.Now().UTC(),
+			FromAgent: "alice",
+			ToAgent:   "bob",
+			ThreadID:  "thr-hmac",
+			HopCount:  0,
+			MaxHops:   5,
+			Status:    message.StatusPending,
+			Body:      "original",
+		}, []byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signedForTamper.Body = "tampered!"
+		tamperedRaw, err := message.Marshal(signedForTamper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(busDir, string(transport.FolderInbox), "msg-tampered-bad.md"), tamperedRaw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		// Set BOTH MDBUS_HMAC_KEY and MDBUS_HMAC_KEY_FILE in process env and verify they are stripped from hook subprocess.
+		t.Setenv("MDBUS_HMAC_KEY", key)
+		t.Setenv("MDBUS_HMAC_KEY_FILE", keyFile)
+
+		outFile := filepath.Join(t.TempDir(), "hmac-hook-out.json")
+		t.Setenv("MDBUS_TEST_HOOK", "1")
+		t.Setenv("MDBUS_TEST_HOOK_MODE", "capture")
+		t.Setenv("MDBUS_TEST_HOOK_OUT", outFile)
+
+		stdout.Reset()
+		stderr.Reset()
+		code := Run(ctx, []string{
+			"watch", "--bus", busDir, "--agent", "bob",
+			"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+			"--require-signature",
+			"--once", "--json",
+		}, nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("watch --require-signature failed (exit %d): %s", code, stderr.String())
+		}
+
+		// Valid message processed and hook did NOT receive MDBUS_HMAC_KEY or MDBUS_HMAC_KEY_FILE.
+		if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderProcessed), "msg-signed-ok.md")); err != nil {
+			t.Fatalf("expected msg-signed-ok.md in processed/: %v", err)
+		}
+		capturedRaw, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("read hook output: %v", err)
+		}
+		var captured capturedHookPayload
+		if err := json.Unmarshal(capturedRaw, &captured); err != nil {
+			t.Fatalf("unmarshal hook output: %v", err)
+		}
+		if captured.HasHMACKeyEnv || captured.HasHMACKeyFileEnv {
+			t.Fatalf("HMAC env vars leaked into hook subprocess: HasHMACKeyEnv=%v HasHMACKeyFileEnv=%v",
+				captured.HasHMACKeyEnv, captured.HasHMACKeyFileEnv)
+		}
+
+		// Unsigned and tampered messages must both be dead-lettered with INVALID_SIGNATURE.
+		for _, id := range []string{"msg-unsigned-bad", "msg-tampered-bad"} {
+			sidecar := filepath.Join(busDir, string(transport.FolderDeadLetter), id+".md.err")
+			b, rErr := os.ReadFile(sidecar)
+			if rErr != nil {
+				t.Fatalf("expected dead-letter sidecar %s: %v", sidecar, rErr)
+			}
+			if !strings.Contains(string(b), `"INVALID_SIGNATURE"`) {
+				t.Fatalf("expected INVALID_SIGNATURE in %s, got %s", sidecar, string(b))
+			}
+		}
+	})
+
+	t.Run("hmac_config_and_io_exit_codes", func(t *testing.T) {
+		busDir := filepath.Join(t.TempDir(), "bus")
+		var stdout, stderr bytes.Buffer
+		if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+
+		// Clear env vars so only explicit flags/subtest env apply.
+		t.Setenv("MDBUS_HMAC_KEY", "")
+		t.Setenv("MDBUS_HMAC_KEY_FILE", "")
+		_ = os.Unsetenv("MDBUS_HMAC_KEY")
+		_ = os.Unsetenv("MDBUS_HMAC_KEY_FILE")
+
+		// --require-signature without key -> exit 2
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"watch", "--bus", busDir, "--agent", "bob", "--hook", "echo", "--require-signature", "--once",
+		}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for --require-signature without key, got %d", code)
+		}
+
+		// Explicit --hmac-key-file "" -> exit 2
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--hmac-key-file", "", "--body", "hi",
+		}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for empty --hmac-key-file, got %d", code)
+		}
+
+		// Missing --hmac-key-file -> exit 1 (I/O error)
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--hmac-key-file", filepath.Join(t.TempDir(), "missing.key"), "--body", "hi",
+		}, nil, &stdout, &stderr); code != 1 {
+			t.Fatalf("expected exit 1 for missing --hmac-key-file, got %d", code)
+		}
+
+		// Empty key file (newlines only) -> exit 2
+		emptyKeyFile := filepath.Join(t.TempDir(), "empty.key")
+		if err := os.WriteFile(emptyKeyFile, []byte("\r\n\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"watch", "--bus", busDir, "--agent", "bob", "--hook", "echo", "--hmac-key-file", emptyKeyFile, "--once",
+		}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for empty key file, got %d", code)
+		}
+
+		// Oversized key file (> 64 KiB) -> exit 2
+		bigKeyFile := filepath.Join(t.TempDir(), "big.key")
+		if err := os.WriteFile(bigKeyFile, bytes.Repeat([]byte("k"), maxHMACKeyBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--hmac-key-file", bigKeyFile, "--body", "hi",
+		}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for oversized key file, got %d", code)
+		}
+
+		// Explicit empty MDBUS_HMAC_KEY="" -> exit 2
+		t.Setenv("MDBUS_HMAC_KEY", "")
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{
+			"send", "--bus", busDir, "--from", "alice", "--to", "bob", "--body", "hi",
+		}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for empty MDBUS_HMAC_KEY, got %d", code)
+		}
+	})
+}
+
+func TestSendBoundedBodyFileAndStdinRejection(t *testing.T) {
+	ctx := context.Background()
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var stdout, stderr bytes.Buffer
+	if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+
+	maxBody := guardrail.DefaultConfig().MaxBodyBytes
+	oversizedBody := strings.Repeat("a", maxBody+1)
+
+	// 1. Oversized stdin via --body-file -
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir,
+		"--from", "alice", "--to", "bob", "--id", "msg-oversized-stdin",
+		"--body-file", "-",
+	}, strings.NewReader(oversizedBody), &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for oversized stdin, got %d", code)
+	}
+	if _, err := os.Lstat(filepath.Join(busDir, string(transport.FolderInbox), "msg-oversized-stdin.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized stdin message should not be written to inbox/, err=%v", err)
+	}
+
+	// 2. Oversized file via --body-file <path>
+	bodyPath := filepath.Join(t.TempDir(), "oversized.md")
+	if err := os.WriteFile(bodyPath, []byte(oversizedBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir,
+		"--from", "alice", "--to", "bob", "--id", "msg-oversized-file",
+		"--body-file", bodyPath,
+	}, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for oversized body file, got %d", code)
+	}
+	if _, err := os.Lstat(filepath.Join(busDir, string(transport.FolderInbox), "msg-oversized-file.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized file message should not be written to inbox/, err=%v", err)
+	}
+}
+
+func TestCLI_InvalidSignatureDoesNotPoisonDedupOrClearRetryState(t *testing.T) {
+	ctx := context.Background()
+	busDir := filepath.Join(t.TempDir(), "bus")
+	var stdout, stderr bytes.Buffer
+	if code := Run(ctx, []string{"init", "--bus", busDir}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+
+	const id = "msg-no-poison"
+	t.Setenv("MDBUS_HMAC_KEY", "probe-4c-secret-key")
+	t.Setenv("MDBUS_HMAC_KEY_FILE", "")
+	_ = os.Unsetenv("MDBUS_HMAC_KEY_FILE")
+
+	// Pre-populate retry state for id to verify INVALID_SIGNATURE does not clear it.
+	tracker := newHookRetryTracker(busDir, &stderr)
+	if attempts := tracker.RecordFailure(id+".md", id, "prior transient error", 10*time.Millisecond, time.Now().UTC()); attempts != 1 {
+		t.Fatalf("expected initial retry attempt 1, got %d", attempts)
+	}
+
+	// Place a forged/unsigned message with id in inbox/.
+	forgedRaw, err := message.Marshal(message.Message{
+		ID:        id,
+		Timestamp: time.Now().UTC(),
+		FromAgent: "alice",
+		ToAgent:   "bob",
+		ThreadID:  "thr-no-poison",
+		HopCount:  0,
+		MaxHops:   5,
+		Status:    message.StatusPending,
+		Body:      "forged unsigned payload",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(busDir, string(transport.FolderInbox), id+".md"), forgedRaw, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	outFile := filepath.Join(t.TempDir(), "no-poison-hook-out.json")
+	t.Setenv("MDBUS_TEST_HOOK", "1")
+	t.Setenv("MDBUS_TEST_HOOK_MODE", "capture")
+	t.Setenv("MDBUS_TEST_HOOK_OUT", outFile)
+
+	// 1st watch: forged message dead-lettered with INVALID_SIGNATURE.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--require-signature", "--once", "--json",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("first watch failed (exit %d): %s", code, stderr.String())
+	}
+
+	var ev1 watchEvent
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &ev1); err != nil {
+		t.Fatalf("unmarshal first watch event (%q): %v", stdout.String(), err)
+	}
+	if ev1.Event != "dead_letter" || ev1.Code != "INVALID_SIGNATURE" || ev1.MessageID != id {
+		t.Fatalf("expected INVALID_SIGNATURE dead_letter for %s, got %+v", id, ev1)
+	}
+
+	// Verify .seen is NOT created and retry state is NOT cleared.
+	dedup, err := guardrail.NewFileDedupStore(filepath.Join(busDir, transport.DirInternalState, "dedup"), time.Minute, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, err := dedup.Has(ctx, id); err != nil || has {
+		t.Fatalf("expected .seen NOT poisoned for %s, has=%v err=%v", id, has, err)
+	}
+	if gotAttempts := newHookRetryTracker(busDir, &stderr).loadAttempts(id); gotAttempts != 1 {
+		t.Fatalf("expected retry state preserved (1) after INVALID_SIGNATURE, got %d", gotAttempts)
+	}
+
+	// Now send the authentic signed message with the SAME id.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"send", "--bus", busDir,
+		"--from", "alice", "--to", "bob",
+		"--id", id, "--thread", "thr-no-poison",
+		"--body", "authentic payload",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("authentic send failed (exit %d): %s", code, stderr.String())
+	}
+
+	// 2nd watch: re-seeds from dead-letter/ and MUST process authentic message cleanly (NOT DUPLICATE_MESSAGE_ID).
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{
+		"watch", "--bus", busDir, "--agent", "bob",
+		"--hook", os.Args[0], "--hook-arg", "-test.run=^TestHelperHookProcess$",
+		"--require-signature", "--once", "--json",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("second watch failed (exit %d): %s", code, stderr.String())
+	}
+
+	var ev2 watchEvent
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &ev2); err != nil {
+		t.Fatalf("unmarshal second watch event (%q): %v", stdout.String(), err)
+	}
+	if ev2.Event != "processed" || ev2.Code != "OK" || ev2.MessageID != id {
+		t.Fatalf("expected authentic message %s to be processed, got %+v", id, ev2)
+	}
+	if _, err := os.Stat(filepath.Join(busDir, string(transport.FolderProcessed), id+".md")); err != nil {
+		t.Fatalf("expected %s.md in processed/: %v", id, err)
+	}
 }

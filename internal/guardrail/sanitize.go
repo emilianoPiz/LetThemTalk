@@ -188,7 +188,6 @@ var (
 )
 
 func neutralizePromptMarkers(input string) (string, bool) {
-	lower := strings.ToLower(input)
 	var b strings.Builder
 	neutralized := false
 	last := 0
@@ -197,7 +196,7 @@ func neutralizePromptMarkers(input string) (string, bool) {
 		if input[i] != '<' {
 			continue
 		}
-		if matchesPromptMarkerAt(lower, i) {
+		if matchesPromptMarkerAt(input, i) {
 			if !neutralized {
 				b.Grow(len(input) + 16)
 				neutralized = true
@@ -215,20 +214,36 @@ func neutralizePromptMarkers(input string) (string, bool) {
 	return b.String(), true
 }
 
-func matchesPromptMarkerAt(lower string, idx int) bool {
-	rest := lower[idx:]
+func matchesPromptMarkerAt(input string, idx int) bool {
+	rest := input[idx:]
 	for _, marker := range breakoutMarkers {
-		if strings.HasPrefix(rest, marker) {
+		if hasASCIIPrefixFold(rest, marker) {
 			return true
 		}
 	}
 	for _, prefix := range instructionTagPrefixes {
-		if strings.HasPrefix(rest, prefix) && len(rest) > len(prefix) {
+		if hasASCIIPrefixFold(rest, prefix) && len(rest) > len(prefix) {
 			delim := rest[len(prefix)]
-			if delim == '>' || delim == ' ' || delim == '\t' || delim == '\n' || delim == '\r' {
+			if delim == '>' || delim == '/' || delim == ' ' || delim == '\t' || delim == '\n' || delim == '\r' {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
 }

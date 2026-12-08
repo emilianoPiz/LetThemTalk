@@ -128,3 +128,140 @@ func ResolveSafeChild(parentDir, name string) (string, error) {
 
 	return childAbs, nil
 }
+
+// ValidateSubdirNoSymlink verifies that rootDir (and optional relPath inside it)
+// exists as a real, non-symlink directory without any symlink components inside
+// the bus subtree, while permitting symlinked OS ancestors above rootDir (e.g.
+// /var -> /private/var on macOS).
+func ValidateSubdirNoSymlink(rootDir, relPath string) error {
+	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
+	}
+
+	rootInfo, err := os.Lstat(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !rootInfo.IsDir() {
+		return ErrInvalidPath
+	}
+
+	if relPath == "" {
+		return nil
+	}
+	cleanRel := filepath.Clean(relPath)
+	if cleanRel == "." {
+		return nil
+	}
+	if filepath.IsAbs(relPath) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return ErrInvalidPath
+	}
+
+	cur := absRoot
+	for _, comp := range strings.Split(cleanRel, string(filepath.Separator)) {
+		if comp == "" || comp == "." {
+			continue
+		}
+		cur = filepath.Join(cur, comp)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return os.ErrNotExist
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return ErrSymlinkNotAllowed
+		}
+		if !info.IsDir() {
+			return ErrInvalidPath
+		}
+	}
+
+	canonRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return err
+	}
+	canonTarget, err := filepath.EvalSymlinks(filepath.Join(absRoot, cleanRel))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(canonRoot, canonTarget)
+	if err != nil || rel != cleanRel {
+		return ErrSymlinkNotAllowed
+	}
+
+	return nil
+}
+
+func ensureSafeSubdir(rootDir, relPath string, perm os.FileMode) error {
+	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
+	}
+
+	rootInfo, err := os.Lstat(absRoot)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if mkErr := os.MkdirAll(absRoot, perm); mkErr != nil {
+			return mkErr
+		}
+		rootInfo, err = os.Lstat(absRoot)
+		if err != nil {
+			return err
+		}
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkNotAllowed
+	}
+	if !rootInfo.IsDir() {
+		return ErrInvalidPath
+	}
+
+	if relPath == "" {
+		return ValidateSubdirNoSymlink(rootDir, "")
+	}
+	cleanRel := filepath.Clean(relPath)
+	if filepath.IsAbs(relPath) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return ErrInvalidPath
+	}
+	if cleanRel != "." {
+		cur := absRoot
+		for _, comp := range strings.Split(cleanRel, string(filepath.Separator)) {
+			if comp == "" || comp == "." {
+				continue
+			}
+			cur = filepath.Join(cur, comp)
+			info, lErr := os.Lstat(cur)
+			if lErr != nil {
+				if !errors.Is(lErr, os.ErrNotExist) {
+					return lErr
+				}
+				if mkErr := os.Mkdir(cur, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+					return mkErr
+				}
+				info, lErr = os.Lstat(cur)
+				if lErr != nil {
+					return lErr
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return ErrSymlinkNotAllowed
+			}
+			if !info.IsDir() {
+				return ErrInvalidPath
+			}
+		}
+	}
+
+	return ValidateSubdirNoSymlink(rootDir, relPath)
+}

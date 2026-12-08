@@ -89,5 +89,22 @@ func (m Message) Validate() error {
 	if !m.Status.IsValid() {
 		return fmt.Errorf("%w: invalid status %q", ErrInvalidFieldValue, m.Status)
 	}
+	if m.Signature != "" && !isValidHexSignature(m.Signature) {
+		return fmt.Errorf("%w: invalid signature format", ErrInvalidFieldValue)
+	}
 	return nil
+}
+
+func isValidHexSignature(sig string) bool {
+	if len(sig) != 64 {
+		return false
+	}
+	for i := 0; i < len(sig); i++ {
+		b := sig[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }

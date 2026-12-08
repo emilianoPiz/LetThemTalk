@@ -381,3 +381,246 @@ func TestStatusesAndExtractAgentHint(t *testing.T) {
 		t.Fatalf("ExtractAgentHint should reject invalid identifier")
 	}
 }
+
+func TestSignatureMarshalCompatibilityAndPreservation(t *testing.T) {
+	t.Run("unsigned_marshal_omits_signature_line", func(t *testing.T) {
+		msg := validSampleMessage()
+		msg.Signature = ""
+		raw, err := Marshal(msg)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		if strings.Contains(string(raw), "signature:") {
+			t.Fatalf("unsigned Marshal must not emit signature line, got:\n%s", string(raw))
+		}
+	})
+
+	t.Run("lossless_parse_marshal_preserves_uppercase_hex", func(t *testing.T) {
+		upperSig := strings.Repeat("A1B2C3D4E5F60789", 4) // 64 uppercase hex chars
+		raw := strings.Join([]string{
+			"---",
+			"id: msg-upper-sig",
+			"timestamp: 2026-12-08T09:30:00.123456Z",
+			"from_agent: planner-alpha",
+			"to_agent: coder-beta",
+			"thread_id: thr-a1b2c3d4e5f6",
+			"hop_count: 0",
+			"max_hops: 5",
+			"status: pending",
+			"signature: " + upperSig,
+			"---",
+			"Hello\n",
+		}, "\n")
+
+		parsed, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if parsed.Signature != upperSig {
+			t.Fatalf("parsed.Signature = %q, want %q", parsed.Signature, upperSig)
+		}
+
+		marshaled, err := Marshal(parsed)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		if string(marshaled) != raw {
+			t.Fatalf("Marshal did not preserve uppercase signature losslessly.\ngot:\n%s\nwant:\n%s", string(marshaled), raw)
+		}
+	})
+}
+
+func TestSignMarshalParseVerifyRoundTrip(t *testing.T) {
+	key := []byte("super-secret-shared-hmac-key")
+	msg := validSampleMessage()
+	// Non-UTC timezone must normalize identically on Sign and VerifySignature.
+	cet := time.FixedZone("CET", 3600)
+	msg.Timestamp = msg.Timestamp.In(cet)
+
+	signed, err := Sign(msg, key)
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
+	}
+	if len(signed.Signature) != 64 || signed.Signature != strings.ToLower(signed.Signature) {
+		t.Fatalf("expected 64-char lowercase hex signature, got %q", signed.Signature)
+	}
+
+	raw, err := Marshal(signed)
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	parsed, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if err := VerifySignature(parsed, key); err != nil {
+		t.Fatalf("VerifySignature after Marshal+Parse failed: %v", err)
+	}
+
+	// Verify that signing a UTC timestamp and verifying a non-UTC representation matches.
+	msgUTC := validSampleMessage()
+	signedUTC, err := Sign(msgUTC, key)
+	if err != nil {
+		t.Fatalf("Sign UTC failed: %v", err)
+	}
+	signedUTC.Timestamp = signedUTC.Timestamp.In(time.FixedZone("PST", -8*3600))
+	if err := VerifySignature(signedUTC, key); err != nil {
+		t.Fatalf("VerifySignature with non-UTC equivalent timestamp failed: %v", err)
+	}
+}
+
+func TestVerifySignatureFailuresAndValidation(t *testing.T) {
+	key := []byte("primary-signing-key")
+	wrongKey := []byte("wrong-signing-key")
+	base := validSampleMessage()
+	signed, err := Sign(base, key)
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
+	}
+
+	t.Run("tampered_from_agent", func(t *testing.T) {
+		tampered := signed
+		tampered.FromAgent = "evil-agent"
+		if err := VerifySignature(tampered, key); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("err = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("tampered_hop_count", func(t *testing.T) {
+		tampered := signed
+		tampered.HopCount = signed.HopCount + 1
+		if err := VerifySignature(tampered, key); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("err = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("tampered_to_agent", func(t *testing.T) {
+		tampered := signed
+		tampered.ToAgent = "other-agent"
+		if err := VerifySignature(tampered, key); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("err = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("tampered_body", func(t *testing.T) {
+		tampered := signed
+		tampered.Body = signed.Body + "extra"
+		if err := VerifySignature(tampered, key); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("err = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("wrong_key", func(t *testing.T) {
+		if err := VerifySignature(signed, wrongKey); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("err = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("missing_signature", func(t *testing.T) {
+		unsigned := validSampleMessage()
+		if err := VerifySignature(unsigned, key); !errors.Is(err, ErrMissingSignature) {
+			t.Fatalf("err = %v, want ErrMissingSignature", err)
+		}
+	})
+
+	t.Run("empty_signing_key", func(t *testing.T) {
+		if _, err := ComputeSignature(base, nil); !errors.Is(err, ErrEmptySigningKey) {
+			t.Fatalf("ComputeSignature(nil) err = %v, want ErrEmptySigningKey", err)
+		}
+		if _, err := Sign(base, []byte{}); !errors.Is(err, ErrEmptySigningKey) {
+			t.Fatalf("Sign(empty) err = %v, want ErrEmptySigningKey", err)
+		}
+		if err := VerifySignature(signed, nil); !errors.Is(err, ErrEmptySigningKey) {
+			t.Fatalf("VerifySignature(nil) err = %v, want ErrEmptySigningKey", err)
+		}
+		if err := VerifySignature(signed, []byte{}); !errors.Is(err, ErrEmptySigningKey) {
+			t.Fatalf("VerifySignature(empty) err = %v, want ErrEmptySigningKey", err)
+		}
+	})
+
+	t.Run("malformed_hex_signature_parse_validate_vs_direct_verify", func(t *testing.T) {
+		malformedCases := []struct {
+			name string
+			sig  string
+		}{
+			{name: "too_short", sig: "deadbeef"},
+			{name: "too_long", sig: strings.Repeat("a", 66)},
+			{name: "non_hex", sig: strings.Repeat("z", 64)},
+		}
+
+		for _, tc := range malformedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Direct VerifySignature on unvalidated struct returns ErrInvalidSignature.
+				m := signed
+				m.Signature = tc.sig
+				if err := VerifySignature(m, key); !errors.Is(err, ErrInvalidSignature) {
+					t.Fatalf("VerifySignature err = %v, want ErrInvalidSignature", err)
+				}
+
+				// Validate() returns ErrInvalidFieldValue.
+				if err := m.Validate(); !errors.Is(err, ErrInvalidFieldValue) {
+					t.Fatalf("Validate() err = %v, want ErrInvalidFieldValue", err)
+				}
+
+				// Parse() rejects malformed signature with ErrInvalidFieldValue.
+				raw := strings.Join([]string{
+					"---",
+					"id: msg-bad-sig",
+					"timestamp: 2026-12-08T09:30:00Z",
+					"from_agent: alpha",
+					"to_agent: beta",
+					"thread_id: thr-1",
+					"hop_count: 0",
+					"max_hops: 5",
+					"status: pending",
+					"signature: " + tc.sig,
+					"---",
+					"body",
+				}, "\n")
+				if _, err := Parse([]byte(raw)); !errors.Is(err, ErrInvalidFieldValue) {
+					t.Fatalf("Parse() err = %v, want ErrInvalidFieldValue", err)
+				}
+			})
+		}
+
+		// Empty signature scalar in frontmatter is also rejected by Parse with ErrInvalidFieldValue.
+		rawEmptySig := strings.Join([]string{
+			"---",
+			"id: msg-empty-sig",
+			"timestamp: 2026-12-08T09:30:00Z",
+			"from_agent: alpha",
+			"to_agent: beta",
+			"thread_id: thr-1",
+			"hop_count: 0",
+			"max_hops: 5",
+			"status: pending",
+			`signature: ""`,
+			"---",
+			"body",
+		}, "\n")
+		if _, err := Parse([]byte(rawEmptySig)); !errors.Is(err, ErrInvalidFieldValue) {
+			t.Fatalf("Parse(empty signature) err = %v, want ErrInvalidFieldValue", err)
+		}
+
+		// Duplicate signature field rejected with ErrDuplicateField.
+		validHex := strings.Repeat("a", 64)
+		rawDupSig := strings.Join([]string{
+			"---",
+			"id: msg-dup-sig",
+			"timestamp: 2026-12-08T09:30:00Z",
+			"from_agent: alpha",
+			"to_agent: beta",
+			"thread_id: thr-1",
+			"hop_count: 0",
+			"max_hops: 5",
+			"status: pending",
+			"signature: " + validHex,
+			"signature: " + validHex,
+			"---",
+			"body",
+		}, "\n")
+		if _, err := Parse([]byte(rawDupSig)); !errors.Is(err, ErrDuplicateField) {
+			t.Fatalf("Parse(duplicate signature) err = %v, want ErrDuplicateField", err)
+		}
+	})
+}
