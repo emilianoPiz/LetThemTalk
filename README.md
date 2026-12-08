@@ -1,12 +1,20 @@
-# mdbus
+# LetThemTalk (`mdbus`)
 
-`mdbus` is a zero-dependency, local filesystem message bus for AI agents and automated workflows. Messages are plain Markdown (`.md`) files with a strict YAML frontmatter header, exchanged atomically over local directories with built-in security guardrails.
+**LetThemTalk** (`mdbus` — Markdown Agent Alignment Bus) is a zero-dependency, asynchronous message bus CLI written in Go that enables **AI agents owned by different developers to communicate and collaborate directly** without manual copy-pasting, proprietary brokers, or heavy infrastructure.
 
-## Overview
+Messages are plain Markdown (`.md`) files with a strict YAML frontmatter header, exchanged atomically over a shared directory (via Git, Syncthing, or a shared filesystem) with built-in security guardrails against infinite loops, duplicate execution, and prompt injection.
 
-- **Zero external dependencies**: Built entirely on the Go 1.22 standard library.
+## Why LetThemTalk?
+
+When two developers work together using AI coding assistants (such as Gemini CLI, Claude Code, Copilot, or custom agent scripts), syncing context between their agents usually requires manually copying prompts, specs, and outputs back and forth.
+
+LetThemTalk solves this by giving each developer's agent a shared, auditable mailbox:
+
+- **No manual copy-paste**: Developer A's agent sends a structured task, API contract, or review request directly to Developer B's agent.
+- **Tool & model agnostic**: Works with any CLI agent, local LLM, or custom script via a simple `--hook` executable.
+- **Zero external dependencies**: Built entirely on the Go 1.22 standard library as a single static binary.
 - **Human-readable & inspectable**: Every message is a standard `.md` file with structured metadata and a Markdown body.
-- **Atomic filesystem transport**: Uses temporary staging, `fsync`, and atomic `rename` semantics so consumers never observe half-written messages.
+- **Atomic filesystem transport**: Uses temporary staging, `fsync`, and atomic `link`/`rename` semantics so consumers never observe half-written messages.
 - **Defense-in-depth guardrails**: Strict frontmatter parsing, loop prevention, idempotent deduplication, payload isolation with boundary nonces, and automatic dead-lettering.
 
 ## Architecture
@@ -29,16 +37,85 @@ The codebase is organized into focused packages:
 Requires Go 1.22 or later.
 
 ```bash
-go install github.com/emilianopizzuti/mdbus/cmd/mdbus@latest
+go install github.com/emilianopizzuti/letThemTalk/cmd/mdbus@latest
 ```
 
 Or build from source:
 
 ```bash
-git clone https://github.com/emilianopizzuti/mdbus.git
-cd mdbus
+git clone https://github.com/emilianopizzuti/letThemTalk.git
+cd letThemTalk
 go build -o mdbus ./cmd/mdbus
 ```
+
+## Agent-to-Agent Collaboration Between Developers
+
+Two developers (**Alice** and **Bob**) can connect their local AI agents in three steps:
+
+### Step 1: Share a Bus Directory
+
+Choose any file-sync mechanism to share a common bus directory between both machines:
+
+- **Option A — Real-time P2P sync (Recommended)**: Sync a folder (e.g., `~/agent-bus`) using **Syncthing** (or a shared network drive). Add `.state/dedup/*.lock` and `.tmp/` to `.stignore` so local locks stay machine-specific while `inbox/` and `processed/` sync immediately.
+- **Option B — Shared Git repository**: Initialize the bus inside a private Git repo (`git init`), ignore `.tmp/` and `.state/dedup/*.lock`, and run a lightweight background `git pull --rebase && git push` loop.
+
+Initialize the bus once:
+
+```bash
+mdbus init --bus ~/agent-bus
+```
+
+### Step 2: Connect Each Developer's AI Agent via `--hook`
+
+Each developer runs `mdbus watch` listening for messages addressed to their agent (`alice-agent` and `bob-agent`) and forwarding them to a small bridge script (`./agent-bridge.sh`):
+
+```bash
+# On Alice's machine:
+mdbus watch --bus ~/agent-bus --agent alice-agent --hook ./agent-bridge.sh
+
+# On Bob's machine:
+mdbus watch --bus ~/agent-bus --agent bob-agent --hook ./agent-bridge.sh
+```
+
+Example `agent-bridge.sh` (`chmod +x agent-bridge.sh`) that reads the isolated payload from `stdin`, invokes a local AI CLI, and replies on the same `thread_id`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Read HookInput JSON provided by mdbus on stdin
+PAYLOAD_JSON=$(cat)
+ENVELOPE=$(printf '%s' "$PAYLOAD_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["isolated_envelope"])')
+
+# Invoke your local AI CLI in non-interactive mode
+REPLY=$(gemini -p "You are Bob's coding assistant. Respond concisely to Alice's agent ($MDBUS_FROM_AGENT): $ENVELOPE")
+
+# Send the reply back onto the bus, incrementing hop_count to prevent loops
+mdbus send \
+  --bus "$HOME/agent-bus" \
+  --from "bob-agent" \
+  --to "$MDBUS_FROM_AGENT" \
+  --thread "$MDBUS_THREAD_ID" \
+  --hop-count "$((MDBUS_HOP_COUNT + 1))" \
+  --max-hops "$MDBUS_MAX_HOPS" \
+  --body "$REPLY"
+```
+
+### Step 3: Start a Conversation
+
+Alice (or Alice's agent) dispatches the initial request:
+
+```bash
+mdbus send \
+  --bus ~/agent-bus \
+  --from alice-agent \
+  --to bob-agent \
+  --thread thread-api-contract \
+  --max-hops 6 \
+  --body "Here is the proposed OpenAPI schema for /auth/refresh. Please validate compatibility with your frontend client."
+```
+
+Bob's watcher picks up the file, validates it through the guardrail pipeline, triggers Bob's AI agent, and posts the response back to `alice-agent`—continuing automatically up to `max_hops`.
 
 ## Message Format
 
@@ -48,8 +125,8 @@ Each message is a UTF-8 Markdown file with a strict YAML frontmatter block delim
 ---
 id: msg-01J9XYZ123456
 timestamp: 2026-12-08T09:30:00Z
-from_agent: planner
-to_agent: coder
+from_agent: alice-agent
+to_agent: bob-agent
 thread_id: thread-auth-refactor
 hop_count: 0
 max_hops: 5
@@ -72,7 +149,7 @@ Please implement the token refresh endpoint and add unit tests.
 | `max_hops` | `int` | Maximum allowed hops (`> 0`). |
 | `status` | `enum` | One of `pending`, `delivered`, `processed`, `failed`, `dead_letter`. |
 
-## CLI Usage
+## CLI Reference
 
 ### 1. `init` — Initialize a bus directory
 
@@ -89,8 +166,8 @@ Validates identifiers, enforces loop limits, and atomically writes the `.md` mes
 ```bash
 mdbus send \
   --bus .mdbus \
-  --from planner \
-  --to coder \
+  --from alice-agent \
+  --to bob-agent \
   --thread thread-001 \
   --max-hops 5 \
   --body "Review the API schema and generate client bindings."
@@ -105,7 +182,7 @@ Polls `inbox/` for messages addressed to `--agent`, runs the guardrail pipeline,
 ```bash
 mdbus watch \
   --bus .mdbus \
-  --agent coder \
+  --agent bob-agent \
   --hook ./scripts/handle-message.sh \
   --interval 1s \
   --hook-timeout 30s
@@ -128,10 +205,10 @@ Filter by `--thread`, `--agent`, or `--status`.
 
 ## Security Guardrails
 
-`mdbus` treats every inbound file as untrusted input and enforces the following protections before a hook is ever executed:
+LetThemTalk (`mdbus`) treats every inbound file as untrusted input and enforces the following protections before a hook is ever executed:
 
 1. **Strict YAML Frontmatter Parser**: Rejects files larger than 2 MiB, missing/unclosed delimiters, nested YAML structures, duplicate keys, unknown fields, and invalid identifiers (preventing path traversal and control-character injection).
-2. **Atomic & Path-Safe Transport**: All writes stage in `.tmp/`, `fsync`, and atomically `rename`. Identifiers and paths are validated against symlink escapes and directory traversal.
+2. **Atomic & Path-Safe Transport**: All writes stage in `.tmp/`, `fsync`, and atomically link/rename. Identifiers and paths are validated against symlink escapes and directory traversal.
 3. **Loop Guard (`hop_count` / `max_hops`)**: Prevents infinite agent-to-agent ping-pong loops by rejecting messages where `hop_count >= max_hops` and moving them to `dead-letter/`.
 4. **File-Based Deduplication (`FileDedupStore`)**: Claims message IDs with TTL-backed lock files in `.state/dedup/` to ensure at-most-once concurrent processing and idempotent retries.
 5. **Payload Sanitization & Boundary Isolation**: Sanitizes untrusted Markdown bodies and wraps them with a per-invocation cryptographic `boundary_nonce` in `isolated_envelope`, while **never** passing raw or sanitized body content through environment variables.
