@@ -37,13 +37,13 @@ The codebase is organized into focused packages:
 Requires Go 1.22 or later.
 
 ```bash
-go install github.com/emilianopizzuti/letThemTalk/cmd/mdbus@latest
+go install github.com/emilianoPiz/LetThemTalk/cmd/mdbus@latest
 ```
 
 Or build from source:
 
 ```bash
-git clone https://github.com/emilianopizzuti/letThemTalk.git
+git clone https://github.com/emilianoPiz/LetThemTalk.git
 cd letThemTalk
 go build -o mdbus ./cmd/mdbus
 ```
